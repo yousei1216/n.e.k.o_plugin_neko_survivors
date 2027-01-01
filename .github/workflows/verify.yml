@@ -9,6 +9,9 @@ on:
 
 permissions:
   contents: read
+  # Required by upstream's isolated attest job on push/workflow_dispatch.
+  id-token: write
+  attestations: write
 
 jobs:
   verify:
