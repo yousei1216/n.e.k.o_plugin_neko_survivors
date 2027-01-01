@@ -947,6 +947,40 @@ input[type="range"].fx-slider::-moz-range-thumb {
   margin-top: 14px;
 }
 .shop-main { min-width: 0; }
+.build-book, .signed-pact, .job-row {
+  margin: 8px 0;
+  padding: 10px 14px;
+  background: #f5faff;
+  border: 1px solid #d4e6f7;
+  border-radius: 12px;
+  color: #425b75;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.build-book summary { cursor: pointer; font-weight: 700; color: #27618e; }
+.build-book[open] summary { margin-bottom: 8px; }
+.build-book p { margin: 6px 0; }
+.route-line, .report-row { display: grid; gap: 8px; padding: 6px 0; border-top: 1px solid #dae7f3; }
+.route-line { grid-template-columns: 112px 1fr 1fr 1.55fr; }
+.report-row { grid-template-columns: 2fr repeat(4, 1fr); text-align: right; }
+.report-row > :first-child { text-align: left; }
+.mix-line { padding: 4px 0; }
+.build-book .lit { font-weight: 700; color: #007b69; background: #dcf7ef; border-radius: 6px; }
+.pact-stall, .signed-pact { background: #fff5fc; border-color: #edcdea; }
+.pact-stall summary, .signed-pact b { color: #8d3686; }
+.pact-row, .job-row, .trade-row { display:flex; gap:8px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
+.job-row { background:#fff9eb; border-color:#f1dfb4; }
+.pact-row { border-top:1px solid #f1d8e6; padding:8px 0; }
+.pact-row span { color:#aa3758; }
+.pact-icon.has-sprite { display:inline-block; vertical-align:middle; width:34px; height:34px; margin-right:5px; }
+.pact-row .pact-icon.has-sprite { float:left; width:42px; height:42px; }
+.trade-row select { max-width:100%; padding:6px; border-radius:8px; border:1px solid #b3cfe8; color:#285477; background:white; }
+@media(max-width:700px) {
+  .route-line { grid-template-columns: 1fr; gap: 3px; }
+  .report-row { font-size:11px; gap:3px; overflow-wrap:anywhere; }
+  .shop-screen .shop-foot { flex-wrap:wrap; gap:8px; }
+}
 
 /* 第二十轮：商店左侧角色栏。用户要求头像 + 鼠标悬浮显示能力/技能，
    防止玩家忘记自己角色加成的具体数值。悬停走 _bindTips 的 data-tip。 */

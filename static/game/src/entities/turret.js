@@ -50,6 +50,7 @@ export class Turret extends Entity {
     // 第一百三十四轮：智慧型魔棒 —— 炮台也是"炮台攻击"，射程同样 +30%
     //（最终乘算）；追踪注入见 world.spawnBullet。
     if (player.hasItem?.('smart_wand')) this.range *= 1.3;
+    if (player.pact === 'night') this.range *= 0.75;
     this.rateMul = 1 + (s.turretRate + s.attackSpeed * 0.5) / 100;
     this.rateMul *= player.mulFor ? player.mulFor('turretRate') : 1;
     // 记住放它的玩家：炮台每帧要问"这个角色的技能有没有给目标叠层"
@@ -60,6 +61,8 @@ export class Turret extends Entity {
     this.recoil = 0;
     this.spawnAnim = 0.3;
     this.shotsFired = 0;
+    this.heat = 0;
+    this.cooling = false;
     this.damageDealt = 0;
     this.life = def.turretLife ?? 0;  // 0 = 永久
   }
@@ -78,11 +81,18 @@ export class Turret extends Entity {
     }
 
     // 索敌
-    const target = world.grid.nearest(this.x, this.y, this.range, (e) => e.isEnemy && !e.dead);
-    if (!target) return;
+    const owner = this.ownerPlayer;
+    const range = this.range * (owner?.hasItem?.('cat_territory') ?
+      1 + Math.min(0.3,(owner.effects?.still || 0)*0.06) : 1);
+    const target = world.grid.nearest(this.x, this.y, range, (e) => e.isEnemy && !e.dead);
+    if (!target) {
+      this.heat=0;
+      if (this.cooling && (this.cooldown-=dt)<=0) this.cooling=false;
+      return;
+    }
     this.angle = angleTo(this.x, this.y, target.x, target.y);
 
-    this.cooldown -= dt * this.rateMul;
+    this.cooldown -= dt * (!this.cooling && owner?.effects?.rescue > 0 ? 1.3 : 1);
     if (this.cooldown > 0) return;
 
     // 炮台伤害：武器基础伤害 × 等级成长 × 炮台/全局伤害加成
@@ -105,7 +115,7 @@ export class Turret extends Entity {
         x: this.x, y: this.y, angle: a,
         speed: def.speed ?? 400,
         damage: dmg,
-        range: this.range * 1.15,
+        range: range * 1.15,
         // 第一百一十五轮：穿甲弹 —— 炮台子弹同样享受（用户："远程，元素，
         // 炮台"）；衰减在 Bullet 内部按 itemPierce 记账。
         pierce: (def.pierce ?? 0) + (this.ownerPlayer?.apPierce ?? 0),
@@ -125,7 +135,13 @@ export class Turret extends Entity {
     }
 
     this.shotsFired += n;
-    this.cooldown = Math.max(0.1, (def.turretCooldown ?? def.cooldown ?? 3) / Math.max(0.2, this.rateMul));
+    // 多发齐射按开火次数计算热量，不能靠散射跳过散热。
+    if (this.ownerPlayer?.hasItem?.('overheat')) this.heat++;
+    this.cooling=this.heat>=10;
+    if (this.cooling) this.heat=0;
+    const speed = Math.max(0.2, this.rateMul) * (1 + 0.12 * Math.min(8, this.heat));
+    this.cooldown = this.cooling ? 2
+      : Math.max(0.1, (def.turretCooldown ?? def.cooldown ?? 3) / speed);
     this.recoil = 0.16;
     // 第二百轮 A1：开火换成枪口闪光（沿炮口方向）+ 小火花，取代原来的小圆环
     world.fx?.muzzle(this.x + Math.cos(this.angle) * 16, this.y + Math.sin(this.angle) * 16, this.angle, def.color, 1.1);
@@ -163,14 +179,24 @@ export class TurretManager {
    */
   deploy(def, x, y, weapon, player, maxCount) {
     let replaced = null;
-    if (this.items.length >= maxCount) {
-      // 放满了：替换最早放的那一座（玩家不用先手动拆）
-      replaced = this.items.shift();
+    const owned = this.items.filter(t => t.ownerPlayer === player && !t.fort && !t.dead);
+    if (owned.length >= maxCount) {
+      replaced = owned[0];
+      this.items.splice(this.items.indexOf(replaced), 1);
       replaced.dead = true;
     }
     const t = new Turret(def, x, y, weapon, player);
     this.items.push(t);
     return { placed: true, replaced, turret: t };
+  }
+
+  fortify(weapon, player) {
+    const t = new Turret(weapon.def,player.x,player.y,weapon,player);
+    t.fort = true;
+    t.life = 6;
+    t.damageMul *= 2;
+    t.radius *= 1.6;
+    this.items.push(t);
   }
 
   update(dt, player, world) {

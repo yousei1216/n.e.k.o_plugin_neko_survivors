@@ -67,6 +67,7 @@ export class Input {
   moveAxis() {
     // 木偶模式下键盘轴恒为零（keys 已被 _onKeyDown 持续清空，这里双保险）
     if (Input.agentBlocked) return { x: 0, y: 0 };
+    if (this.touchAxis) return this.touchAxis;
     let x = 0, y = 0;
     if (this.isDown('KeyA') || this.isDown('ArrowLeft')) x -= 1;
     if (this.isDown('KeyD') || this.isDown('ArrowRight')) x += 1;

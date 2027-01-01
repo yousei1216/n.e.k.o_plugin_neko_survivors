@@ -30,6 +30,7 @@ export class PhantomClone {
   constructor(player, world, x, y, rng) {
     this.world = world;
     this.isPhantom = true;
+    this.ownerPlayer = player;
     this.isEnemy = false;
     this.dead = false;
     // dealDamage/_onKill 会累计这两个字段（world.js 1009/1067 行）——

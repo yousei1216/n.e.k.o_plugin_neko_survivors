@@ -437,7 +437,9 @@ export class StatSheet {
 
   get values() {
     if (this.dirty || !this.cache) {
-      const out = computeStats(this.base, this.flat, this.pct, this.capBonus ?? {});
+      const flat = { ...this.flat };
+      for (const [k,v] of Object.entries(this.equipment || {})) flat[k] = (flat[k] || 0) + v;
+      const out = computeStats(this.base, flat, this.pct, this.capBonus ?? {});
       // 诅咒按乘算作用在最终值上（夹紧同样感知 capBonus）
       for (const k of STAT_KEYS) {
         const c = this.curse[k];

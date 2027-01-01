@@ -430,7 +430,7 @@ function farmMenuHtml(index, plot, meta) {
         ${CROPS.map((c) => {
           const n = meta.farm.seeds?.[c.id] | 0;
           return `<button class="farm-menu-item" data-plant="${c.id}" ${n <= 0 ? 'disabled' : ''}>
-            <b style="color:${c.body}">${c.glyph} ${c.name}</b>
+            <b style="color:${c.body}"><img class="shop-crop-img" src="${c.sprite}" alt=""> ${c.name}</b>
             <span>×${n} · ${fmtTime(c.growMs)}</span>
           </button>`;
         }).join('')}

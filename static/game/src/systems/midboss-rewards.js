@@ -356,6 +356,7 @@ export function scoreBoon(option, player, waveIndex = 0) {
 export function pickBestBoon(options, player, waveIndex = 0) {
   let best = null, bestS = -Infinity;
   for (const o of options || []) {
+    if (!o || (player && !isAvailable(o,player))) continue;
     const s = scoreBoon(o, player, waveIndex);
     if (s > bestS) { bestS = s; best = o; }
   }
@@ -366,6 +367,10 @@ const BOON_MAP = Object.fromEntries(MIDBOSS_BOONS.map((b) => [b.id, b]));
 
 /** 某些奖励在特定局面下没有意义（例如红品已集齐）→ 不参与抽卡 */
 function isAvailable(def, player) {
+  if (def.id === 'g_hitbox') return (player.boons?.hitboxStacks ?? 0) < 4;
+  if (def.id === 'g_elemental') return !player.boons?.elemental;
+  if (def.id === 'p_ms_hit') return !player.boons?.msOnHit;
+  if (player.isP2 && (def.id === 'p_pet_dmg' || def.id === 'g_pet_cd')) return false;
   if (def.id === 'g_red') return redItemPool(player).length > 0;
   if (def.id === 'w_weapon_lv' || def.id === 'b_weapon') return (player.weapons?.length ?? 0) > 0;
   return true;
@@ -402,7 +407,10 @@ export function rollMidBossBoons(rng, game, count = 3, player = game.player) {
     }
     used.add(picked.id);
     const tierDef = BOON_TIERS[picked.tier];
-    out.push({ ...picked, tierName: tierDef.name, color: tierDef.color });
+    const stacks=p.boons?.hitboxStacks ?? 0;
+    const extra = picked.id==='g_hitbox' ? `（${stacks} → ${stacks+1} 层，上限 4）`
+      : ['p_ms_hit','g_elemental'].includes(picked.id) ? '（未获得 → 启用）' : '';
+    out.push({ ...picked, desc:picked.desc+extra, tierName: tierDef.name, color: tierDef.color });
   }
   return out;
 }

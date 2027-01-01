@@ -23,6 +23,7 @@
 
 // 第一百七十八轮：地形避让需要 blockedAt（实验室地砖/花园花坛）
 import { blockedAt } from '../data/terrain.js';
+import { getItem } from '../data/items.js';
 import { ARENA as VIRGIL_ARENA } from './vergil.js';
 import { ARENA as FLAN_ARENA } from './flandre.js';
 import { ARENA as HALLOWEEN_ARENA } from './halloween.js';
@@ -567,7 +568,7 @@ export class NekoPilot {
             // 已贴身：站桩踹（清移动目标防止漂移），rescueHit 的 0.2s gate
             // 在 player.update 里按 dt 递减，这里每帧调只会按节拍生效
             p.agentMoveTarget = null;
-            best.rescueHit();
+            best.rescueHit(p);
           } else {
             p.agentMoveTarget = { x: best.x, y: best.y };
           }
@@ -579,6 +580,12 @@ export class NekoPilot {
       }
     }
 
+    if (world.errand && !bossMode && nearestD>90 && p.hp>p.maxHp*0.5 &&
+        p===(world.player2 ?? world.player)) {
+      const q=world.errand, mark=q.target ?? q.points[q.stage];
+      p.agentMoveTarget = {x:mark.x,y:mark.y};
+      return;
+    }
     // 只要有"非近战"武器就风筝（ranged/element/turret 都算）；
     // 全近战则保持攻击半径环绕输出
     let hasRanged = false;
@@ -1293,6 +1300,9 @@ export class NekoPilot {
     for (let i = list.length - 1; i >= 0; i--) {
       const r = list[i];
       if (!r || typeof r.id !== 'string') continue;
+      const def=getItem(r.id);
+      // 代打保留领取阎魔刀等纯收益物品的能力，带个人代价的物品留给玩家决定。
+      if (def?.optIn || def?.curse || def?.finalTakenMul>1) continue;
       if (p.addItem(r.id)) {
         // 第二百二十五轮：队友的掉落已经各自独立结算，这里不再复制
         list.splice(i, 1);
@@ -1316,6 +1326,12 @@ export class NekoPilot {
   // 商店：优先买远程武器（定风筝基调），再补 afford 道具，然后推波
   // ---------------------------------------------------------
   _nextWave(g, ent) {
+    const buyer = ent ?? g.player;
+    if (this.entity && !g.world?.partners?.().includes(buyer)) return;
+    if (g.shop?.visitors?.has(buyer?.characterId)) {
+      if (!this.entity) g._leaveShop?.();
+      return;
+    }
     try {
       const shop = g.shop;
       const p = ent ?? g.player;
@@ -1326,6 +1342,9 @@ export class NekoPilot {
       // 阎魔刀/濡湿小镰刀等红品永远躺在栏里。entity 模式（P2~P4）不碰 P1 的栏。
       if (!this.entity) this._claimPendingRewards(g, p);
       if (shop && p && Array.isArray(shop.offers)) {
+        shop.visitors?.add(p.characterId);
+        shop.choosePact?.(p);
+        shop.useTicket?.(p);
         // ① 先合成：两把同名 → 高一阶武器（T4 传说只能合成得到，伤害跃升）
         // 第一百七十一轮（2P）：entity 模式跳过 —— canCombine 会扫到
         // P1 货架的同名武器（分池泄漏，花 P2 的钱买 P1 的格子）
@@ -1352,7 +1371,7 @@ export class NekoPilot {
         // 修：① 每波买满自己 4 格；② 富有（>150）时任何非诅咒道具都买
         // （属性保值，钱趴着才是亏）；③ 囤钱 >120 自动刷新货架接着买
         // （最多 3 轮，刷新费便宜且保留已售格）。
-        const rushWeapons = weaponCount < 6 && (g.waveIndex ?? 0) < 5;
+        const rushWeapons = weaponCount < (p.weaponLimit ?? 6) && (g.waveIndex ?? 0) < 5;
         const buyCap = 4;
         let bought = 0;
         // ---- 第一百七十一轮（2P）：商店分池 —— entity 模式只买自己
@@ -1373,10 +1392,12 @@ export class NekoPilot {
         // 余额不超过30，11-20不超过100。该花就花"）—— 硬预算：低于 10 波
         // 压到 30，11 波起 100。刷新门槛与兜底扫货都按这个水位走。
         const matCap = (g.waveIndex ?? 0) < 10 ? 30 : 100;
+        const maxHpS = p.stats?.get?.('maxHp') ?? p.maxHp ?? 0;
+        const ehpOk = maxHpS * (1 + Math.min(1, (p.stats?.get?.('armor') ?? 0) / 30)) > 50;
         for (let round = 0; round < 5 && bought < buyCap; round++) {
           if (round > 0) {
             // 囤钱刷新：钱趴着 = 发育不良（用户实测 1k+ 金币暴毙局）
-            if (p.materials < matCap + 40) break;
+            if (p.materials < matCap + 40 && !shop.freeRefresh?.has(slotIdx)) break;
             const rr = shop.reroll?.(p, slotBase);   // 201 轮：只刷新自己那一段（旧写法刷新的是 P1 的前 4 格）
             if (!rr?.ok) break;
             this._log(`囤钱刷新货架（剩 ${Math.floor(p.materials)}）`);
@@ -1384,7 +1405,8 @@ export class NekoPilot {
           for (let slot = slotBase; slot < slotEnd && bought < buyCap; slot++) {
           const o = shop.offers[slot];
           if (!o || o.sold) continue;
-          if (!(p.materials >= o.price)) continue;
+          const cost = shop.quote?.(p,slot)?.price ?? o.price;
+          if (!(p.materials >= cost) || o.data?.optIn) continue;
           const isWeapon = o.kind === 'weapon';
           // 决策：非近战武器见到就买（远程/元素/炮台都定风筝基调）；
           // 同名武器已持有就不重复买（重复买占栏不叠属性）；
@@ -1397,8 +1419,6 @@ export class NekoPilot {
           // ---- 184 轮（用户："负面道具不是不可以买，但要保障一击线不能
           // 太低，比如猫娘ai自己算一下自己的等效生命值高于40-50再买扣血
           // 上限的道具，不至于买了满血一下就死了"）—— EHP>50 放行负面。
-          const maxHpS = p.stats?.get?.('maxHp') ?? p.maxHp ?? 0;
-          const ehpOk = maxHpS * (1 + Math.min(1, (p.stats?.get?.('armor') ?? 0) / 30)) > 50;
           if ((hasCurse || hasNegPct) && !ehpOk) continue;
           // 血量/移速道具见到必买（10 血基底的命根子 + 风筝流的腿）
           const isHpItem = ['warm_milk', 'healing_herb', 'cat_taffy', 'wool_armor', 'steel_plate', 'running_shoes', 'feather'].includes(o.data?.id);
@@ -1413,14 +1433,15 @@ export class NekoPilot {
           const want = rushWeapons
             ? (isWeapon || isHpItem || rich)
             : (isRangedWeapon
-              || (isWeapon && weaponCount < 6)
+              || (isWeapon && weaponCount < (p.weaponLimit ?? 6))
               || isHpItem
               || (!isWeapon && (bought < 2 || rich) && (o.price >= 10 || rich)));
           if (!want) continue;
+          const prior = p.materials;
           const r = shop.buy(p, slot);
           if (r && r.ok !== false) {
             bought++;
-            this._log(`商店购入【${o.data?.name ?? o.data?.id ?? slot}】(-${o.price})${rushWeapons && isWeapon ? '（6 武器冲刺）' : ''}`);
+            this._log(`商店购入【${o.data?.name ?? o.data?.id ?? slot}】(-${prior-p.materials})`);
           }
           }
         }
@@ -1431,7 +1452,7 @@ export class NekoPilot {
           let pick = -1, pickPrice = 0;
           for (let slot = slotBase; slot < slotEnd; slot++) {
             const o = shop.offers[slot];
-            if (!o || o.sold || o.price > p.materials) continue;
+            if (!o || o.sold || o.data?.optIn || (shop.quote?.(p,slot)?.price ?? o.price) > p.materials) continue;
             const oc = o.data?.curse && Object.keys(o.data.curse).length > 0;
             const onp = o.data?.pct && Object.values(o.data.pct).some((v) => Number(v) < 0);
             if ((oc || onp) && !ehpOk) continue;
@@ -1444,10 +1465,11 @@ export class NekoPilot {
           this._log(`兜底扫货【${shop.offers[pick]?.data?.name ?? pick}】(-${shop.offers[pick]?.price})`);
         }
       }
-    } catch { /* 商店买不成不影响推波 */ }
+    } catch (err) { console.warn('AI 商店采购中断',err); }
     // 第一百七十轮（2P）：entity 模式（pilot2）只买东西**不推波** ——
     // 推波是全局动作，由 P1 的 pilot 统一负责（不然两个大脑各推一次）
-    if (this.entity) return;
+    if (this.entity) { g._saveGame?.(); return; }
+    if (g._leaveShop) { g._leaveShop(); return; }
     if (typeof g._beginWave === 'function' && Number.isInteger(g.waveIndex)) {
       // 防抖：同一波只推一次（shop 态每帧都会 tick 进来，不防抖会一帧
       // 推好几波 —— 实测曾一路推到 53638 波）

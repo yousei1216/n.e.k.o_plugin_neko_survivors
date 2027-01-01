@@ -26,6 +26,7 @@ export class Bullet extends Entity {
     // 只是没走到过那条路（world.js L613 直接读 player.stats）。
     // 第十六轮要给"命中时的距离"和"命中者的角色技能"结算，必须真的带上玩家。
     this.ownerPlayer = cfg.ownerPlayer ?? null;
+    this.shard = !!cfg.shard;
     this.kind = cfg.kind ?? 'ranged';
     this.behavior = cfg.behavior ?? 'shot';
     this.pierce = cfg.pierce ?? 0;
@@ -119,7 +120,7 @@ export class Bullet extends Entity {
       const arr = this.radius + ally.radius + 40;
       if (adx * adx + ady * ady <= arr * arr) {
         this.dead = true;
-        const revived = ally.rescueHit();
+        const revived = ally.rescueHit(this.ownerPlayer);
         if (revived) {
           world.fx?.nova?.(ally.x, ally.y, 26, '#7cf3c4');
           world.fx?.damageText?.(ally.x, ally.y - ally.radius - 10, '救援成功！', false, '#7cf3c4');
@@ -161,6 +162,7 @@ export class Bullet extends Entity {
         // 走的是**同一条** dealDamage 路径 —— 不显式标记的话，
         // 玩家本体武器的命中也会给敌人叠层，技能就不是"炮台专精"了。
         fromTurret: this.kind === 'turret',
+        shard: this.shard,
       });
 
       if (this.explosionRadius > 0) {
@@ -244,6 +246,7 @@ export class EnemyBullet extends Entity {
     // 用户要的是"类似激光水柱，很快" —— 一个圆球以 1400px/s 飞过去
     // 在视觉上仍然只是"一颗很快的子弹"，必须有长度才有激光的观感。
     this.laser = !!cfg.laser;
+    this.laneLead = !!cfg.laneLead;
     // 光束长度（仅 laser 用）；表示"这一束有多长"
     this.laserLength = cfg.laserLength ?? 120;
     // 第五十七轮：墙壁反弹（495 年的波纹）——

@@ -30,6 +30,7 @@ const ROOT = './assets';
 export const SPRITE_KINDS = {
   weapon: { dir: 'weapons', prefix: 'weapon_' },
   item: { dir: 'items', prefix: 'item_' },
+  reward: { dir: 'rewards', prefix: '' },
   character: { dir: 'characters', prefix: 'char_' },
   enemy: { dir: 'enemies', prefix: 'enemy_' },
   background: { dir: 'backgrounds', prefix: 'bg_', ext: '.jpg' },

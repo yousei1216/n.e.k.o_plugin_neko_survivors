@@ -32,12 +32,13 @@ function dmgOf(e) {
 }
 
 /** 发一颗弹（统一加判定缩小 + 同屏上限）。返回是否真的发了 */
-function put(e, world, x, y, angle, speed, shape, color, r, range = 900) {
+function put(e, world, x, y, angle, speed, shape, color, r, range = 900, lead = false) {
   const list = world.enemyBullets?.items;
   if (list && list.length >= SIG_BULLET_CAP) return false;
   world.spawnEnemyBullet({
     trueTier: e.trueTier, x, y, angle, speed, damage: dmgOf(e),
     radius: r, hitRadius: r * 0.6, color, range, shape,
+    laneLead: lead,
   });
   return true;
 }
@@ -71,7 +72,7 @@ function pandora(e, dt, ctx) {
         const x = axis + sgn * c * GRID;
         const n = 4 + Math.floor(rnd() * 2);                       // 每列 4~5 颗，纵向间距 52px
         for (let k = 0; k < n; k++) {
-          put(e, world, x, top - k * 52, Math.PI / 2, phase >= 3 ? 250 : 215, 'drop', '#c56cf0', 7.5);
+          put(e, world, x, top - k * 52, Math.PI / 2, phase >= 3 ? 250 : 215, 'drop', '#c56cf0', 7.5, 900, k === 0);
         }
       }
     }
@@ -87,7 +88,7 @@ function pandora(e, dt, ctx) {
         // 左右镜像：两侧同时向中间压
         for (const sgn of [-1, 1]) {
           for (let k = 0; k < 3; k++) {
-            put(e, world, px + sgn * (520 + k * 54), y, sgn < 0 ? 0 : Math.PI, 205, 'rice', '#ff9fe0', 6);
+            put(e, world, px + sgn * (520 + k * 54), y, sgn < 0 ? 0 : Math.PI, 205, 'rice', '#ff9fe0', 6, 900, k === 0);
           }
         }
       }
@@ -142,11 +143,11 @@ function nono(e, dt, ctx) {
       const cy = py + (player.vy ?? 0) * lead;
       const SP = 26, N = 8, SPEED = 210, COL = '#4ab8ff';
       // 向下的柱：从上方 cy-430 起，竖直 N 颗排成一条线，一起往下压
-      for (let k = 0; k < N; k++) put(e, world, cx, cy - 430 - k * SP, Math.PI / 2, SPEED, 'orb', COL, 6.5);
+      for (let k = 0; k < N; k++) put(e, world, cx, cy - 430 - k * SP, Math.PI / 2, SPEED, 'orb', COL, 6.5, 900, k === 0);
       // 向右的柱（从左侧来）与向左的柱（从右侧来），错开半个玩家身位
       for (let k = 0; k < N; k++) {
-        put(e, world, cx - 520 - k * SP, cy - 96, 0, SPEED, 'orb', COL, 6.5);
-        put(e, world, cx + 520 + k * SP, cy + 96, Math.PI, SPEED, 'orb', COL, 6.5);
+        put(e, world, cx - 520 - k * SP, cy - 96, 0, SPEED, 'orb', COL, 6.5, 900, k === 0);
+        put(e, world, cx + 520 + k * SP, cy + 96, Math.PI, SPEED, 'orb', COL, 6.5, 900, k === 0);
       }
     }
   }
@@ -209,7 +210,7 @@ function barrage(e, dt, ctx) {
     for (let i = 0; i < N; i++) {
       if (i === gapIdx || i === gapIdx + 1) continue;               // 缺口 2 格宽
       const off = (i - (N >> 1)) * SP;
-      put(e, world, sx + lx * off, sy + ly * off, a, 170, 'orb', '#59f0ff', 7, 1200);
+      put(e, world, sx + lx * off, sy + ly * off, a, 170, 'orb', '#59f0ff', 7, 1200, true);
     }
   };
 

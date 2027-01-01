@@ -29,6 +29,7 @@
 // ============================================================
 
 import { WORLD_SIZE } from '../data/terrain.js';
+import { environmentHit } from './status.js';
 // 第一百八十五轮：特效 v2（预烘焙火球/烟/碎屑/余烬/裂缝/声波环；火=加法，烟=普通混合）
 import * as CF from './comet-fx.js';
 
@@ -536,11 +537,11 @@ export class CometDisaster {
       }
     }
     // 敌人：20% maxHp + 500 真伤
-    for (const e of world.enemies?.items ?? []) {
+    for (const e of world.enemies?.items.slice() ?? []) {
       if (!e || e.dead) continue;
       if (Math.hypot(e.x - x, e.y - y) <= R + e.radius) {
         const dmg = Math.round(e.maxHp * BOLT_ENEMY_PCT) + BOLT_ENEMY_FLAT;
-        try { e.takeDamage(dmg, { pierceArmor: true }); } catch { /* */ }
+        environmentHit(world, e, dmg);
       }
     }
   }
@@ -559,11 +560,11 @@ export class CometDisaster {
         try { world.fx?.damageText?.(p.x, p.y - p.radius - 12, `-${dmg}`, true, '#ff5544'); } catch { /* */ }
       }
     }
-    for (const e of world.enemies?.items ?? []) {
+    for (const e of world.enemies?.items.slice() ?? []) {
       if (!e || e.dead) continue;
       if (Math.hypot(e.x - this.cx, e.y - this.cy) <= R + e.radius) {
         const dmg = Math.round(e.maxHp * BOOM_ENEMY_PCT) + BOOM_ENEMY_FLAT;
-        try { e.takeDamage(dmg, { pierceArmor: true }); } catch { /* */ }
+        environmentHit(world, e, dmg);
       }
     }
   }

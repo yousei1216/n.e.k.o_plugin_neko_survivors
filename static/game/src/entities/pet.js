@@ -286,6 +286,16 @@ export class Pet extends Entity {
       return;
     }
 
+    // 护送时任一队员均可接力。有人等在路标旁时，先跟到路标再恢复跟随主角。
+    const escort=world.errand;
+    if (escort?.id==='escort') {
+      const mark=escort.points[escort.stage];
+      if (world.players().some(p=>!p.dead && !p.downed && (p.x-mark.x)**2+(p.y-mark.y)**2<=62**2)) {
+        this.state='follow';
+        this._followPlayer(dt,mark);
+        return;
+      }
+    }
     const toPlayer = dist(this.x, this.y, player.x, player.y);
     // 离得太远就无条件回来（"不会离玩家太远"）
     if (toPlayer > LEASH) {

@@ -15,6 +15,7 @@ import { WeaponInstance } from './weapon.js';
 import { audio } from '../systems/audio.js';
 import { getCharSkill } from '../data/char-skills.js';
 import { attachCharRuntime } from '../systems/char-runtime.js';
+import { rebuild, resetCombat, tickBuild, recordHit } from '../systems/builds.js';
 
 // 第一百三十四轮：小鱼干「每升一级，所有属性 +1」的属性全集。
 // 剔除 turretMax（flat 但有 max=8 的实体数量属性）——多 1 座炮台上限
@@ -236,6 +237,7 @@ export class Player extends Entity {
     // （重试本波会整个重建 Player，所以运行时状态天然被重置 ——
     //  这也是不做成全局单例的原因，见 char-runtime.js 的注释。）
     attachCharRuntime(this);
+    resetCombat(this);
   }
 
   /**
@@ -257,14 +259,16 @@ export class Player extends Entity {
   // 武器管理
   // ---------------------------------------------------------
   get weaponCount() { return this.weapons.length; }
-  get hasWeaponSlot() { return this.weapons.length < MAX_WEAPONS; }
+  get weaponLimit() { return this.pact === 'crown' ? 3 : MAX_WEAPONS; }
+  get hasWeaponSlot() { return this.weapons.length < this.weaponLimit; }
 
   addWeapon(weaponId, level = 1) {
-    if (this.weapons.length >= MAX_WEAPONS && level === 1) return null;
+    if (!this.hasWeaponSlot) return null;
     const def = getWeapon(weaponId);
     if (!def) return null;
     const inst = new WeaponInstance(def, level);
     this.weapons.push(inst);
+    rebuild(this);
     return inst;
   }
 
@@ -275,7 +279,7 @@ export class Player extends Entity {
 
   removeWeapon(inst) {
     const i = this.weapons.indexOf(inst);
-    if (i >= 0) this.weapons.splice(i, 1);
+    if (i >= 0) { this.weapons.splice(i, 1); rebuild(this); }
   }
 
   // ---------------------------------------------------------
@@ -411,7 +415,14 @@ export class Player extends Entity {
   /** 本体入账（不带共享，供 gainMaterials 的队友侧调用） */
   _gainMaterialsLocal(amount) {
     // 第二百一十六轮：中 Boss 蓝色「招财猫」材料 +10%
-    this.materials += amount * (this.boons?.matGain ?? 1);
+    let income = amount * (this.boons?.matGain ?? 1) * (this.inWave && this.pact === 'coupon' ? 0.75 : 1);
+    if (this.creditDebt > 0 && this.inWave) {
+      const paid = Math.min(this.creditDebt, income);
+      income -= paid;
+      this.creditDebt -= paid;
+    }
+    this.materials += income;
+    if (this.inWave) this.waveIncome = (this.waveIncome || 0) + income;
   }
 
   // ---------------------------------------------------------
@@ -470,6 +481,19 @@ export class Player extends Entity {
     if (this.downed) return 0;
     if (this.dead) return 0;
     if (!ignoreI && this.invuln > 0) return 0;
+    if (!ignoreI && !opts.noTaken && this.effects?.dash && opts.fixedDamage == null) {
+      this.effects.dash = false;
+      this.effects.moving = 0;
+      this.invuln = 0.3;
+      const world = this.world;
+      for (let i=0; world && i<6; i++) {
+        const x=this.x+Math.cos(this.facing)*8, y=this.y+Math.sin(this.facing)*8;
+        if (Math.max(Math.abs(x),Math.abs(y))+this.radius>=world.halfSize || world.isBlocked?.(x,y,this.radius)) break;
+        this.x=x; this.y=y;
+      }
+      this.onDodge?.();
+      return 0;
+    }
 
     // ---- 第一百零八轮：浓雾 miss ----
     // 用户："玩家的攻击有20%概率miss，敌人也是（概率计算为额外增加
@@ -503,7 +527,13 @@ export class Player extends Entity {
     // ---- 第一百四十轮：固定真伤直取（在一切乘区之前）----
     if (opts.fixedDamage != null) {
       const fixed = Math.max(1, opts.fixedDamage);
+      recordHit(this, fixed, opts.source || '固定伤害');
       let toHpF = fixed;
+      if (this.boxShield>0) {
+        const absorbed=Math.min(toHpF,this.boxShield);
+        this.boxShield-=absorbed;
+        toHpF-=absorbed;
+      }
       if (this.shield > 0) {
         const absorbedF = Math.min(this.shield, toHpF);
         this.shield -= absorbedF;
@@ -558,6 +588,7 @@ export class Player extends Entity {
     // 第四十九轮：莱万汀「受到的伤害 +50% 最终加成」（道具侧的最终乘算，
     // 与角色技能同一位置 —— 护甲之后、护盾之前）。
     if ((this.takenFinalMul ?? 1) !== 1) final *= this.takenFinalMul;
+    if (!opts.noTaken && this.pact === 'bell') final *= 1.35;
 
     // ---- 第一百六十六轮：猫娘代打辅助光环「猫娘的敏捷」----
     // pilot（代打大脑）接管期间**单次受伤至多 1 点**（悠怡"猫的步伐"
@@ -620,7 +651,14 @@ export class Player extends Entity {
     //   shieldFullBlock 开关控制（见构造函数里的注释）。
     //   开关默认 false，所以其余 7 个角色和所有老测试行为完全不变。
     let toHp = final;
-    if (this.shield > 0) {
+    if (this.boxShield > 0) {
+      const absorbed = Math.min(this.boxShield, toHp);
+      this.boxShield -= absorbed;
+      toHp -= absorbed;
+    }
+    const source=opts.source || (opts.projectile ? '敌方弹幕' : '接触或范围伤害');
+    recordHit(this, final, source + (opts.trueBonus>0 ? `（含 ${Math.round(opts.trueBonus*10)/10} 真伤）` : ''));
+    if (this.shield > 0 && toHp > 0) {
       if (this.shieldFullBlock) {
         // 完全格挡：整段伤害都由护盾吃，一点不溢出到血量。
         // 护盾不够也照样全吃（用户的例子就是"1 点盾挨 100 伤害"）。
@@ -827,6 +865,7 @@ export class Player extends Entity {
 
   /** 倒下（2P 实验）：不死、不结算，留在场上等队友打醒 */
   down() {
+    this.downAt=this.timeAlive;
     this.downed = true;
     this.downCount += 1;
     this.rescueProgress = this.rescueNeed;   // 满紫起步，打空复活
@@ -841,7 +880,7 @@ export class Player extends Entity {
   }
 
   /** 队友的每次有效攻击 → 紫条 -1；清零即 30% 血站起 */
-  rescueHit() {
+  rescueHit(helper) {
     if (!this.downed) return false;
     // 救援攻击 0.2s 全局 CD：同一时间窗内的多发命中只算一刀
     if ((this._rescueGate ?? 0) > 0) return false;
@@ -854,8 +893,12 @@ export class Player extends Entity {
     this.rescueProgress = Math.max(0, Math.round(this.rescueProgress ?? this.rescueNeed) - 1);
     if (this.rescueProgress <= 0) {
       this.downed = false;
+      this.downAt=null;
       this.hp = Math.max(1, Math.round(this.maxHp * 0.3));
       this.invuln = 2;
+      if (helper?.effects && (helper.hasItem?.('rescue_ribbon') || this.hasItem('rescue_ribbon'))) {
+        this.effects.rescue = helper.effects.rescue = 6;
+      }
       this.onRevive?.();
       return true;   // true = 复活了
     }
@@ -1097,6 +1140,7 @@ export class Player extends Entity {
     // 第五十轮：芙兰战演出+秘弹期间 noAttack=true（那时她本人不在场，
     // 打不着）；芙兰登场瞬间恢复（用户："芙兰出现就恢复攻击"）。
     if (!this.noAttack) {
+      tickBuild(this, world, dt);
       for (const w of this.weapons) {
         w.update(dt, this, world);
       }
@@ -1151,8 +1195,9 @@ export class Player extends Entity {
    * 受击无敌帧沿用芙兰的 1 秒口径。
    */
   halloweenHit(sourceX, sourceY) {
-    if (this.invuln > 0 || this.dead) return 0;
+    if (this.invuln > 0 || this.dead || this.downed) return 0;
     const dmg = Math.max(1, Math.round(this.stats.get('maxHp') * 0.10));
+    recordHit(this,dmg,'双猫弹幕');
     this.hp -= dmg;
     this.damageTaken += dmg;
     this.invuln = FLANDRE_HIT_INVULN;
@@ -1177,6 +1222,7 @@ export class Player extends Entity {
   remiliaHit(sourceX, sourceY) {
     if (this.invuln > 0 || this.dead || this.downed) return 0;
     const dmg = Math.max(1, Math.round(this.stats.get('maxHp') * 0.10));
+    recordHit(this,dmg,'终演弹幕');
     this.hp -= dmg;
     this.damageTaken += dmg;
     this.invuln = FLANDRE_HIT_INVULN;
@@ -1197,6 +1243,7 @@ export class Player extends Entity {
       * (this.pilotBuff ? 0.25 : 1)
       // 199 轮：序章 30 秒教学卡里队友 AI 的减伤（FlandreFight 在序章期间置 0.5，转入正式符卡/收尾时复位 1）
       * (this.flandreEase ?? 1)));
+    recordHit(this,dmg,'符卡弹幕');
     this.hp -= dmg;
     this.damageTaken += dmg;
     // 第九十七轮：1 秒受击免疫（FLANDRE_HIT_INVULN），否则一发连发直接蒸发

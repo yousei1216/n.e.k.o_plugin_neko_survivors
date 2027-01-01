@@ -6,15 +6,19 @@
 import { RNG, randomSeed } from './core/rng.js';
 // 第一百六十三轮：移动端主循环限帧 30fps（仅手机，桌面恒 false 不受限）
 import { MOBILE } from './core/mobile.js';
+import { installTouch } from './ui/touch.js';
 import { Input } from './core/input.js';
 import { Camera } from './core/camera.js';
 import { Renderer } from './systems/renderer.js';
 import { World } from './systems/world.js';
 import { Shop } from './systems/shop.js';
+import { rebuild, resetCombat } from './systems/builds.js';
+import { beginErrand, tickErrand, offeredErrand } from './systems/errands.js';
+import { PACTS } from './data/builds.js';
 import { WeatherSystem } from './systems/weather.js';
 import { CometDisaster } from './systems/comet.js';
 import { Player } from './entities/player.js';
-import { PICKUP_TYPE } from './entities/pickup.js';
+import { PICKUP_TYPE, Pickup } from './entities/pickup.js';
 import { Pet } from './entities/pet.js';
 // 第一百六十轮：四重存在（莱万汀分身）
 import { PhantomClone } from './entities/phantom.js';
@@ -26,7 +30,7 @@ import * as Life from './systems/life-state.js';
 import { rollUpgrades } from './data/upgrades.js';
 import { getUpgrade } from './data/upgrades.js';
 // 第二百一十六轮：中 Boss 技能能力奖励（白/蓝/紫/金 三选一）
-import { rollMidBossBoons, applyMidBossBoon, pickBestBoon } from './systems/midboss-rewards.js';
+import { MIDBOSS_BOONS, rollMidBossBoons, applyMidBossBoon, pickBestBoon } from './systems/midboss-rewards.js';
 // 第十七轮：CHARACTERS 不再需要 —— 解锁逻辑删掉后，
 // 选人界面直接用 availableCharacters()（现在恒等于全部角色）。
 import { availableCharacters, getCharacter, getSpriteCharacters, CHARACTERS, CHARACTER_MAP } from './data/characters.js';
@@ -168,7 +172,7 @@ export class Game {
 
     // N.E.K.O 猫娘接入：独立运行时静默跳过，不影响游戏
     this.nekoReady = false;
-    this._initNeko();
+    if (!document.documentElement.dataset.toy) this._initNeko();
 
     // 贴图预加载：异步、不阻塞、失败静默回落。
     // 故意不 await —— 图还没到就先按老画法渲染，加载完 UI 会自己重绘。
@@ -275,13 +279,14 @@ export class Game {
         pets: ['kitten'],
         // 特效贴图（第一百轮）：芙兰战背景大魔法阵 —— 原版 Extra 关
         // stg7enm sprite #86 的 720² 高清重制版。可选增强，失败就不画。
-        fx: ['magic_circle_86'],
+        fx: ['magic_circle_86', 'cast_sun', 'cast_ice', 'cast_void', 'burst_star'],
         // 角色立绘（第十一轮；第十三轮起 8 个角色全都有图）。
         // 仍然走 getSpriteCharacters() 而不是整个 CHARACTERS ——
         // 万一以后加了没有立绘的角色，这样不会每局发一堆必定 404。
         // 和敌人那边用同一个套路，让测试能读同一份规则。
         characters: getSpriteCharacters(),
       });
+      plan.reward = [...MIDBOSS_BOONS.map(b => b.id), ...PACTS.map(p => `pact_${p.id}`)];
       const stats = await sprites.preload(plan);
       this._spritesLoaded = sprites.ready;
       // 加载完后重绘一次，让已经渲染过的界面（比如标题/商店）用上贴图
@@ -1169,6 +1174,7 @@ export class Game {
       pilots.forEach((pt, i) => {
         const np = fresh[i];
         if (np && pt) pt.start(this, { entity: np });
+        else if (pt) { pt.on=false; pt.entity=null; }
       });
     } else if (window.NekoAgent?.pilot2 && fresh[0]) {
       window.NekoAgent.pilot2.start(this, { entity: fresh[0] });
@@ -1194,7 +1200,7 @@ export class Game {
     this.player.duoMode = true;
     p2.duoMode = true;
     p2.world = this.world;
-    const offs = [[60, 40], [-60, 40], [60, -40]][Math.min(3, slot) - 2] ?? [60, 40];
+    const offs = [[60, 40], [-60, 40], [60, -40]][slot - 2] ?? [60, 40];
     p2.x = this.player.x + offs[0];
     p2.y = this.player.y + offs[1];
     if (slot === 3) this.world.player3 = p2;
@@ -1204,9 +1210,10 @@ export class Game {
   }
 
   startRun(characterId, opts = {}) {
-    this.rng = new RNG(randomSeed());
+    this.rng = new RNG(opts.seed ?? randomSeed());
     this.player = new Player(characterId, this.rng);
     this.world = new World(this.rng, this.camera);
+    this.world.player = this.player;
     this.world.setDifficulty(this.difficultyId);
     // ---- 第一百七十轮：2P 猫娘队友（双猫娘同游实验）----
     // opts.duo = true 时创建第二个真玩家实体（另一个角色），两人都打
@@ -1239,6 +1246,10 @@ export class Game {
     }
     this._partySize = party;
     this._duoEnabled = party >= 2 || !!opts.duo;
+    this._lastWaveIncome = null;
+    this._pendingErrand = null;
+    this.fixedSeed = opts.seed != null;
+    if (!this._duoEnabled) this._bindPartyPilots(1);
     // ---- 万圣节战实测纠偏（用户："ai猫娘的倒地系统疑似失效"）：pilot 的救援分支读
     // `globalThis.__duo || g.__duo`，而这两个标志此前只在标题菜单的 2P/3P/4P 按钮和
     // ?party= 里置位 —— 测试按钮 / 任何直接 startRun({party}) 的入口里它们是 undefined，
@@ -1257,7 +1268,7 @@ export class Game {
     this.shop = new Shop(this.rng);
     this.shop.difficultyId = this.difficultyId;   // 噩梦分段涨价（第七轮）
     // 第四十七轮：角色专属刷新费倍率（悠怡萌妹 0.5，其余 1）
-    this.shop.rerollCostMul = this.player.def?.rerollCostMul ?? 1;
+    this.shop.rerollCostMul = this.player.char?.rerollCostMul ?? 1;
     this.camera.snapTo(0, 0);
 
     // Boss 击杀 -> 猫娘欢呼
@@ -1311,7 +1322,6 @@ export class Game {
     this.ui.clearOverlay();
     this.ui.showHud(true);
     this.state = STATE.PLAYING;
-    this._clearSave();
 
     // BGM 开始（首次点击后音频上下文已解锁）。
     // 第 1 波由 _beginWave(0) 在下面接线，这里不重复点歌。
@@ -1360,6 +1370,14 @@ export class Game {
   _beginWave(index) {
 
     this.waveIndex = index;
+    this.playerUlt = this.world.playerUlt = null;
+    this.playerUltWave = -1;
+    this._mateUltWaves = {};
+    // 记录抽签前的状态；重试重放同一次抽签，地图去重只参考上一波。
+    this._waveStart = {
+      rng:this.rng.state, prev:this._prevBackgroundId ?? null, fired:!!this.comet?.fired,
+      special:this.world._lastSpecialWave ?? null,
+    };
     // 第二百二十二轮：新波次重置红品掉落去重（重试本波也能重新掉）
     this._bossRedWave = -1;
     // 第一百八十轮：天彗龙乱入判定 —— 第 6 波起 10%、每波 +5%，
@@ -1375,11 +1393,12 @@ export class Game {
       if (Array.isArray(pend) && pend.length > 12) {
         const sold = pend.splice(0, pend.length - 12);
         const mats = sold.reduce((s, r) => s + (Number(r?.sellValue) || 4), 0);
-        if (this.player && mats > 0) this.player.materials += mats;
+        if (this.player && mats > 0) this.player.gainMaterials(mats);
         this.ui?.toast?.(`战利品栏堆了太多！${sold.length} 件旧战利品自动折价 +${mats} 材料`, '', 5000);
       }
     }
     this.world.startWave(index);
+    this.world.lastSeconds = false;
     // 第一百五十三轮：无限模式标志同步给 world —— 变异体概率判定用
     //（普通 10% / 无限 20%）。每波同步一次，读档/当场开启都自然生效。
     this.world.endless = this.endlessEnabled;
@@ -1406,6 +1425,12 @@ export class Game {
     //（用户实测："2p的悠怡的猫的步伐不会刷新，只生效过一次之后的新
     // 回合都是直接死"）；双死重开时 P2 重建实例才"看起来好了"。
     for (const pl of (this.world.players?.() ?? [this.player])) {
+      if (!pl) continue;
+      resetCombat(pl);
+      pl.inWave = true;
+      pl.waveIncome = 0;
+      pl.openingWallet = pl.materials;
+      pl.huntDiscount = false;
       pl?.charRt?.onRoundStart?.();
       pl?.extraCharRt?.onRoundStart?.();
     }
@@ -1502,6 +1527,7 @@ export class Game {
 
     // 第八轮：拍下"这一波刚开局"的快照，供死亡后「重试本波」恢复。
     // 放在最后拍，确保拍的是完全初始化好的状态。
+    beginErrand(this);
     this._snapshotWave();
   }
 
@@ -1525,6 +1551,7 @@ export class Game {
     if (dt <= 0) dt = 1 / 60;
 
     this._update(dt);
+    this.syncTouch?.();
     this._render();
 
     this.input.endFrame();
@@ -1645,6 +1672,9 @@ export class Game {
     // ---- 第一百四十一轮：阎魔刀 · 次元斩 ----
     // 生命低于 50% 时自动释放，每回合限一次；时间变慢只作用于怪物
     //（世界 dt×0.05），玩家照常速拔刀。斩击只伤敌人：每连每怪 500 真伤。
+    const wielder = !this.playerUlt && this.world.players().find((pl,i) =>
+      pl && !pl.dead && !pl.downed && pl.hasItem?.('yamato') && pl.hp < pl.maxHp * 0.5 &&
+      (i===0 ? this.playerUltWave : this._mateUltWaves?.[i+1]) !== this.waveIndex);
     if (this.playerUlt) {
       // 已在次元斩中：推进演出（真实秒）
       const pu = this.playerUlt;
@@ -1668,7 +1698,7 @@ export class Game {
           const foes = this.world.enemies.items.filter((e) => !e.dead
             && Math.abs(e.x - cam.cx) < vw && Math.abs(e.y - cam.cy) < vh);
           for (const e of foes) {
-            e.takeDamage(500, { pierceArmor: true });
+            this.world.ultimateStrike(pu.owner, e);
             if (aimed < 24) {
               aimed++;
               const a2 = Math.random() * Math.PI * 2;
@@ -1701,32 +1731,10 @@ export class Game {
       this.world.playerUlt = this.playerUlt;   // 渲染层读这个画玩家刀光
     } else if (this.world.playerUlt) {
       this.world.playerUlt = null;
-    } else if (
-      // ---- 第一百八十四轮：阎魔刀对 2P 也生效 ----
-      // 用户："如果猫的步伐不刷新，是不是阎魔刀也不刷新？刷新效果不在
-      // 2p角色身上生效？"—— 触发与每波限一次标志都只认 P1。现在 P2
-      // 自己的 yamato 自己判（p2UltWave 独立计数），演出复用同一段。
-      (
-        (p.hasItem?.('yamato') && !p.dead
-          && p.hp < p.stats.get('maxHp') * 0.5
-          && this.playerUltWave !== this.waveIndex)
-        || this.world.partners?.().some((q) => !q.dead && !q.downed
-          && q.hasItem?.('yamato')
-          && q.hp < q.stats.get('maxHp') * 0.5
-          && !((this._mateUltWaves ??= {})[q === this.world.player2 ? 2 : q === this.world.player3 ? 3 : 4] === this.waveIndex))
-      )
-      && this.world.enemies.items.some((e) => !e.dead)
-    ) {
-      if (p.hasItem?.('yamato') && !p.dead && p.hp < p.stats.get('maxHp') * 0.5) {
-        this.playerUltWave = this.waveIndex;     // 每回合限一次
-      } else {
-        // 队友触发：各自槽位独立的每回合限一次（184 轮 1~4P 泛化）
-        const q = this.world.partners().find((pl) => !pl.dead && !pl.downed
-          && pl.hasItem?.('yamato') && pl.hp < pl.stats.get('maxHp') * 0.5
-          && (this._mateUltWaves ??= {})[pl === this.world.player2 ? 2 : pl === this.world.player3 ? 3 : 4] !== this.waveIndex);
-        if (q) (this._mateUltWaves ??= {})[q === this.world.player2 ? 2 : q === this.world.player3 ? 3 : 4] = this.waveIndex;
-      }
-      this.playerUlt = { t: 0, blades: [], launched: 0, acc: 0 };
+    } else if (wielder && this.world.enemies.items.some(e => !e.dead)) {
+      if (wielder === p) this.playerUltWave = this.waveIndex;
+      else this._mateUltWaves[this.world.players().indexOf(wielder)+1] = this.waveIndex;
+      this.playerUlt = { owner:wielder, t: 0, blades: [], launched: 0, acc: 0 };
       this.world.playerUlt = this.playerUlt;
       this.ui.toast('阎魔刀 · 次元斩！', 'good', 2500);
       // ---- 第一百六十轮：次元斩音效（玩家侧）----
@@ -1745,6 +1753,7 @@ export class Game {
     // —— 用户："玩家没有吃到眩晕，这个眩晕对玩家也要有效"。dt=0 = 定住；
     // AI 的 moveAxis 由 agentBlocked 一并清零，演出期间谁都动不了。）
     const stunDt = cometFreeze ? 0 : dt;
+    this.world.lastSeconds = this.waveTimeLeft > 0 && this.waveTimeLeft <= 10;
     p.update(stunDt, this.input, this.camera, this.world);
 
     // ---- 第一百七十一轮：2P 真人键位（右侧小键盘）----
@@ -1784,6 +1793,7 @@ export class Game {
     // 第一百八十二轮：天彗龙眩晕**不再全冻世界** —— 弹幕照常飞，
     // 敌人个体冻结在 world.update 内部（enemyFrozen → e.update(0)）。
     this.world.update(dt * (this.playerUlt ? 0.05 : 1), p, this.waveTimer);
+    tickErrand(this,stunDt);
 
     // 相机跟随
     this.camera.follow(p.x, p.y, dt);
@@ -2383,6 +2393,8 @@ export class Game {
   // =========================================================
   _endWave() {
     const p = this.player;
+    this.world.lastSeconds=false;
+    this.world.errand=null;
     this.waveEnding = true;
     audio.play('waveClear');
     // 第二百二十轮：每过 1 回合发扭蛋券；无限模式每回合 2 张。
@@ -2405,13 +2417,15 @@ export class Game {
 
     // ---- 第一百六十轮：动态难度结算（隐式，见 world.tuneDiffScale）----
     // 在清场前调：此刻 world._waveT / _killAges 还是本波的完整数据。
-    this.world.tuneDiffScale();
+    this.world.recordPace();
+    if (!this.fixedSeed) this.world.tuneDiffScale();
 
     // 清场（Boss 除外，但 Boss 波此时应该已经死了）
     // 第四十八轮：Boss 关到时放行（_bossForfeit）时，活着的 Boss 也一并
     // 无声移走 —— 不掉落、不触发击杀结算。
+    const collected = p.waveIncome || 0;
     const cleaned = this.world.endWaveCleanup(p, { removeBosses: !!this._bossForfeit });
-    const cleanupBonus = this.world.lastCleanupBonus || 0;
+    const afterCleanup = p.waveIncome;
 
     // 收获属性：额外材料
     const harvest = Math.round(p.stats.values.harvesting);
@@ -2435,7 +2449,17 @@ export class Game {
 
     // 波次结算奖励：稳定的材料收入，避免前期太穷
     const clearBonus = waveClearBonus(this.waveIndex);
+    const afterHarvest = p.waveIncome;
     p.gainMaterials(clearBonus);
+    const afterClear = p.waveIncome;
+    for (const pl of this.world.players()) {
+      if (pl.hasItem('piggy_bank')) {
+        const interest = Math.min(25, Math.floor((pl.openingWallet || 0) * 0.08));
+        pl.materials += interest;
+        pl.waveIncome += interest;
+      }
+      pl.inWave = false;
+    }
 
     // 每波结束回满血：否则拿不到回血道具的话，下一波开局就可能被秒
     // ---- 第一百八十四轮（1~4P）：**全员**回满 —— 之前只回 P1（p），
@@ -2466,10 +2490,8 @@ export class Game {
 
     // 本波收入小结（让玩家看到钱从哪来）
     this._lastWaveIncome = {
-      cleanup: cleanupBonus,
-      harvest: harvest + skillHarvest + luckHarvest,
-      clear: clearBonus,
-      total: cleanupBonus + harvest + skillHarvest + luckHarvest + clearBonus,
+      collected, cleanup:afterCleanup-collected, harvest:afterHarvest-afterCleanup,
+      clear:afterClear-afterHarvest, interest:p.waveIncome-afterClear, total:p.waveIncome,
     };
 
     // 是否通关
@@ -3506,8 +3528,9 @@ export class Game {
     });
   }
 
-  _openShop() {
+  _openShop(restored = false) {
     this.state = STATE.SHOP;
+    this.ui.showHud(true);
     const p = this.player;
 
     // 处理累积的升级。
@@ -3526,45 +3549,44 @@ export class Game {
     // 音乐就先切到商店了，跟眼前的界面不符。
     audio.playScene('shop');
 
-    this.shop.currentWave = this.waveIndex;
-    this.shop.roll(p, this.waveIndex);
-    // ---- 第一百七十一轮（2P）：商店分池 —— duo 下队友追加自己的专属
-    // 货架（每人 4 格），P1 的 UI 和 AI 只看前 4 格，谁也抢不走谁的货。
-    // 队友的 AI 从各自 slotBase 起买（见 pilot._nextWave 的 slotBase）。
-    // ---- 第一百八十四轮（1~4P）：P3/P4 各追加 4 格。
-    for (const mate of this.world.partners()) {
-      const base = this.shop.offers.length;
-      for (let i = 0; i < 4; i++) {
-        this.shop.offers[base + i] = this.shop._makeOffer(mate, this.waveIndex, i);
+    this.shop.currentWave = this.world.currentWave = this.waveIndex;
+    this.shop.buyers = this.world.players();
+    for (const pl of this.shop.buyers) {
+      pl.inWave=false;
+      // 商店中出售或合成后，仍保留上波所有武器的原等级、伤害和分母。
+      pl.waveReport ??= pl.weapons.map(w=>({id:w.def.id,level:w.level,...w.waveStats}));
+    }
+    if (!restored) {
+      this.shop.roll(p, this.waveIndex);
+      for (const mate of this.world.partners()) {
+        const base = this.shop.offers.length;
+        for (let i = 0; i < 4; i++) {
+          this.shop.offers[base + i] = this.shop._makeOffer(mate, this.waveIndex, i);
+        }
       }
+      this.shop.buyers.forEach((pl,i)=>{
+        if (pl.huntReward) {
+          this.shop.freeRefresh.add(i);
+          pl.huntDiscount=true;
+          pl.huntReward=false;
+        }
+      });
+      this._maybePetSteal(p);
     }
     this._saveGame();
-
-    // ---- 第十二轮第 7 项：小小猫娘偷道具 ----
-    // 用户原话："加个小小猫娘偷取道具的功能，就是有时候她会从商店里偷一个
-    //            道具给你，默认20%，幸运越高概率越高最高50%，
-    //            并且悬浮提示3-5秒（小小猫娘帮你拿了xx道具）。"
-    //
-    // 放在 roll() **之后**、showShop() **之前**：
-    //   * roll() 之后 —— 必须有货架才能偷。
-    //   * showShop() 之前 —— 偷完的那一格要直接显示成已售出，
-    //     否则玩家会看到一件买不了的商品（点下去才报"已售出"）。
-    //
-    // 只在**有宠物**时触发：宠物是第十一轮的跟随单位，
-    // 没有宠物就没有"小小猫娘"，偷东西的人都不存在。
-    this._maybePetSteal(p);
-
     // ---- 第一百六十轮：进商店时提醒待领取战利品 ----
     // 用户反馈链的教训：Boss 红品掉落 toast 只挂几秒（本轮已加到 8s），
     // 打完 Boss 直接弹商店，玩家一走神就错过"掉了什么"。落袋为安：
     // 进商店时按待领取数量再提醒一次。
     const pend = this.world.pendingItemRewards?.length ?? 0;
     if (pend > 0) {
-      this.ui.toast(`有 ${pend} 件战利品待领取！在商店下方的战利品栏决定留下还是卖掉`, 'good', 8000);
+      this.ui.toast(`有 ${pend} 件战利品待领取！可留下、卖掉或带到下一家商店`, 'good', 8000);
     }
 
     this.ui.showShop({
       player: p,
+      errand: this._pendingErrand ? null : offeredErrand(this.rng.seed,this.waveIndex),
+      onChange: () => { if (this.state===STATE.SHOP) this._saveGame(); },
       shop: this.shop,
       waveIndex: this.waveIndex,
       waveIncome: this._lastWaveIncome,
@@ -3589,15 +3611,24 @@ export class Game {
       },
       onSellReward: (i) => {
         const list = this.world.pendingItemRewards || [];
+        if (i === 'all') {
+          const amount = list.reduce((n,r)=>n+r.sellValue,0);
+          list.length=0;
+          p.gainMaterials(amount);
+          audio.play('buy');
+          this.ui.toast(`战利品已售出，基础收入 ${amount} 材料`,'good');
+          return;
+        }
         const r = list[i];
         if (!r) return;
-        p.gainMaterials(r.sellValue);   // 走共享入账（duo 下队友同步到账）
+        const before=p.materials;
+        p.gainMaterials(r.sellValue);
         list.splice(i, 1);
         audio.play('buy');
-        this.ui.toast(`卖掉 ${r.name}，换回 ${r.sellValue} 材料`, 'good');
+        this.ui.toast(`卖掉 ${r.name}，换回 ${Math.round((p.materials-before)*100)/100} 材料`, 'good');
       },
-      onBuy: (slot) => {
-        const res = this.shop.buy(p, slot);
+      onBuy: (slot, mode) => {
+        const res = this.shop.buy(p, slot, mode);
         if (!res.ok) { audio.play('error'); this.ui.toast(res.reason, 'bad'); }
         else if (res.combined) {
           // 武器栏满时买下可合成的武器 → 自动合成
@@ -3648,17 +3679,19 @@ export class Game {
         audio.play('buy');
         this.ui.toast(`已出售 ${name}，换回 ${value} 材料`, 'good');
       },
-      onNext: () => {
-        const next = this.waveIndex + 1;
-        // 按钮音由全局委托统一播（click.ogg），这里不再单独播合成 click
-        this.ui.clearOverlay();
-        // 第九十四轮：state 必须先于 _beginWave 切走 —— _beginWave 末尾
-        // 拍波次快照，state 还挂在 SHOP 上会把 phase:'shop' 写进快照
-        //（正是"重试本波变开店"回归的源头，见 _snapshotWave 的注释）。
-        this.state = STATE.PLAYING;
-        this._beginWave(next);
-      },
+      onNext: () => this._leaveShop(),
     });
+  }
+
+  _leaveShop() {
+    if (this.state!==STATE.SHOP) return;
+    // 同帧点下一波也要让每位队友完成一次采购。
+    for (const pt of window.NekoAgent?.pilots ?? []) {
+      if (pt.on && pt.entity && !this.shop.visitors.has(pt.entity.characterId)) pt._nextWave(this,pt.entity);
+    }
+    this.ui.clearOverlay();
+    this.state=STATE.PLAYING;
+    this._beginWave(this.waveIndex+1);
   }
 
   /**
@@ -3777,7 +3810,7 @@ export class Game {
       this._rafId = null;
       if (this.flandre) this._teardownFlandre();   // 体检修复：退出先拆芙兰战现场
       if (this.vergil) this._teardownVergil();      // 141 轮：维吉尔战同理
-      if (this.player && this.world) this._saveGame();
+      if (this.state===STATE.SHOP) this._saveGame();
       audio.stopMusic?.();
     } catch { /* 退出流程里任何一步失败都不该挡住关窗 */ }
 
@@ -3832,6 +3865,7 @@ export class Game {
       // 快照在语义上就是"波次开局"，恒为 'play'。
       const run = this._serializeRun();
       run.phase = 'play';
+      localStorage.setItem(SAVE_KEY,JSON.stringify(run));
       localStorage.setItem(RETRY_KEY, JSON.stringify({
         run,
         retries: this.waveRetries || 0,
@@ -3876,33 +3910,6 @@ export class Game {
     this._saveMeta();
 
     this._applyRunData(snap.run, { fromRetry: true });
-
-    // ---- 第一百七十一轮修复：duo 重试保留队友 ——
-    // 快照重建 world 是单人流程，这里把队友补回来（v0.3.48"重试后
-    // 变回单人"的根因）。重开局的队友满血满状态、倒地次数清零。
-    // ---- 第一百八十四轮：1~4P —— 按开局人数全量重拉 + AI 全量重绑。
-    if (this._duoEnabled) {
-      const size = this._partySize || 2;
-      const oldChars = [this.world.player2, this.world.player3, this.world.player4]
-        .filter(Boolean).map((pl) => pl.characterId);
-      for (let s = 2; s <= size; s++) {
-        this._spawnPartner(this.player.characterId, oldChars[s - 2], s);
-      }
-      // ---- 第一百七十四轮：AI 队友重绑 ——
-      // _spawnPartner 造的是**新**实体，pilots 还牵着旧的（duo watch
-      // 团灭自动重试后，队友 AI 会失联挂机）。新实体一落地就把大脑接上。
-      const pilots = window.NekoAgent?.pilots;
-      if (Array.isArray(pilots)) {
-        const fresh = this.world.partners();
-        pilots.forEach((pt, i) => {
-          const np = fresh[i];
-          if (np && pt) pt.start(this, { entity: np });   // 无条件重绑（幂等）
-        });
-      } else if (window.NekoAgent?.pilot2?.on) {
-        const np2 = this.world.player2;
-        if (np2) window.NekoAgent.pilot2.start(this, { entity: np2 });
-      }
-    }
 
     // 波次 BGM 已由 _applyRunData → _beginWave 按波数点好（含 Boss 波）。
     // 这里只负责解锁 + 补播被自动播放策略拦下的那次请求。
@@ -3998,10 +4005,17 @@ export class Game {
    * 把当前这一局序列化成可存可恢复的对象。
    * 自动存档、波次快照（重试本波）都用它，保证两边字段永远一致。
    */
-  _serializeRun() {
-    const p = this.player;
+  _serializeMember(p) {
     return {
       characterId: p.characterId,
+      x:p.x,y:p.y, kills:p.kills, damageTaken:p.damageTaken,damageDealt:p.damageDealt,timeAlive:p.timeAlive,
+      pendingLevels:p.pendingLevelUps,
+      waveReport:p.waveReport,
+      pact:p.pact,creditDebt:p.creditDebt,creditWave:p.creditWave,findTicket:p.findTicket,
+      huntDiscount:p.huntDiscount,huntReward:p.huntReward,armorWave:p._armorWave,
+      dealtFinalMul:p.dealtFinalMul ?? 1,takenFinalMul:p.takenFinalMul ?? 1,
+      xpDebt: p.xpDebt ?? 0, materialDebt: p.materialDebt ?? 0,
+      boons: { ...(p.boons || {}) },
       // 第二百二十一轮：T4 随机到的另一位猫娘（读档/重试时重新挂回技能）
       t4CharId: p._t4CharId ?? null,
       waveIndex: this.waveIndex,
@@ -4016,7 +4030,7 @@ export class Game {
       // 老存档没有这个字段 → 恢复时按 0 处理（等价于"没有护盾"）。
       shield: p.shield,
       maxShield: p.maxShield,
-      weapons: p.weapons.map((w) => ({ id: w.def.id, level: w.level })),
+      weapons: p.weapons.map((w) => ({ id: w.def.id, level: w.level, waveStats:{...w.waveStats} })),
       items: [...p.items.entries()],
       upgrades: [...p.upgradesTaken.entries()],
       // 属性修正（base/flat/pct/**curse**）统一由 stats.js 打包。
@@ -4024,8 +4038,21 @@ export class Game {
       // 结果读档 / 重试本波会把诅咒惩罚全部洗掉（血上限 21.50 读一次档
       // 变回 42.00），玩家可以用读档逃掉诅咒代价。详见 serializeStatMods()。
       stats: serializeStatMods(p.stats),
+    };
+  }
+
+  _serializeRun() {
+    return {
+      ...this._serializeMember(this.player),
+      fixedSeed:this.fixedSeed, weather:this.weather.snapshot(), pendingErrand:this._pendingErrand,
+      pickups:this.world.pickups.items.filter(pk=>!pk.dead).map(({type,x,y,value,life,vx,vy})=>({type,x,y,value,life,vx,vy})),
+      vergilFought:!!this._vergilFought,
+      shop:this.shop.snapshot(), waveStart:this._waveStart, rngState:this.rng.state,
+      background:this._prevBackgroundId, special:this.world._lastSpecialWave, fired:this.comet?.fired,
+      diffHp:this.world.diffHp, diffDmg:this.world.diffDmg, income:this._lastWaveIncome,
+      retries:this.waveRetries, autoLevel:!!this.autoLevelAll,
+      pace:this.world.pace,
       seed: this.rng.seed,
-      kills: p.kills,
       difficulty: this.difficultyId,
       // 第十一轮：第 10/20 波 Boss 的"远程/近战"抽签结果。
       //
@@ -4047,18 +4074,6 @@ export class Game {
       // pendingItemRewards，旧代码不序列化 → 开店存档后读档直接丢失。
       pendingItemRewards: (this.world?.pendingItemRewards ?? [])
         .filter((r) => r && typeof r.id === 'string'),
-      // 体检修复（第九十二轮）：莱万汀的最终乘算挂的是玩家裸字段
-      //（不在 StatSheet 里），不存的话读档/重试会静默洗掉
-      //（+80% 伤害 / +50% 承伤双双消失）。老存档没有 → 按 1 处理。
-      dealtFinalMul: p.dealtFinalMul ?? 1,
-      takenFinalMul: p.takenFinalMul ?? 1,
-      // 第九十三轮：过期拾取物的双倍补偿额度也是运行时状态 ——
-      // 不存的话读档/重试本波会把"暂存的收益"清零。
-      xpDebt: p.xpDebt ?? 0,
-      materialDebt: p.materialDebt ?? 0,
-      // 第二百一十六轮：中 Boss 奖励的裸字段（经验/材料/治疗/宠物/判定点）
-      // 不在 StatSheet 里，必须单独存；待选次数也一起存，防止击杀后退出丢奖励。
-      boons: { ...(p.boons || {}) },
       pendingMidBossRewards: this.pendingMidBossRewards || 0,
       // ---- 第一百八十四轮：多人模式进存档（用户："继续游戏应该是不兼容
       // 我们的新多人模式"—— 4P 存档读回来队伍蒸发）。party=人数，mates=
@@ -4067,20 +4082,13 @@ export class Game {
       p1Ai: !!window.NekoAgent?.pilot?.on,
       mates: this._duoEnabled ? this.world.partners().map((pl, i) => ({
         slot: i + 2,
-        characterId: pl.characterId,
-        hp: pl.hp,
-        level: pl.level,
-        xp: pl.xp,
-        xpNeeded: pl.xpNeeded,
-        weapons: pl.weapons.map((w) => ({ id: w.def.id, level: w.level })),
-        items: [...pl.items.entries()],
-        upgrades: [...pl.upgradesTaken.entries()],
-        stats: serializeStatMods(pl.stats),
+        ...this._serializeMember(pl),
       })) : [],
     };
   }
 
   _saveGame() {
+    if (this.state !== STATE.SHOP) return; // 战斗继续始终使用最近一次波首快照
     // 第一百三十六轮：存档守卫 —— waveIndex 不是有效波次（undefined /
     // 负数/读档恢复期）时**不写档**。旧代码会照单全收，而
     // JSON.stringify 会把 undefined 字段直接丢掉 → 档里从此没有
@@ -4105,21 +4113,39 @@ export class Game {
    *   绝不可能是"进商店"；也兜住 localStorage 里已被污染的旧快照）。
    */
   _applyRunData(data, opts = {}) {
-    this.rng = new RNG(data.seed || randomSeed());
+    this.rng = new RNG(data.seed ?? randomSeed());
     this.player = new Player(data.characterId, this.rng);
     // 第二百二十一轮：先挂回 T4 的被动与第二技能运行时，再 restoreStatMods
     //（最终乘算/幸运倍率随后由存档值覆盖，不会重复叠乘；charMul 不在存档里）
     if (data.t4CharId) grantExtraCharacter(this.player, data.t4CharId);
     this.world = new World(this.rng, this.camera);
+    this.world.player = this.player;
+    this.comet?.stopBgm?.();
+    this.comet = this.world.comet = new CometDisaster();
+    this.world.diffHp = clamp(Number(data.diffHp)||1,0.75,1.45);
+    this.world.diffDmg = clamp(Number(data.diffDmg)||1,0.8,1.3);
+    this.autoLevelAll = !!data.autoLevel;
+    if (!opts.fromRetry) this.waveRetries = data.retries || 0;
+    this._lastWaveIncome = data.income ?? null;
+    this._pendingErrand=data.pendingErrand ?? null;
+    this._vergilFought=!!data.vergilFought;
+    this.fixedSeed=!!data.fixedSeed;
+    this.world.pace=data.pace;
+    for (const v of data.pickups || []) {
+      const pk=new Pickup(v.type,v.x,v.y,v.value);
+      pk.life=v.life; pk.vx=v.vx; pk.vy=v.vy;
+      this.world.pickups.add(pk);
+    }
     // 恢复存档里的难度（旧存档没有该字段 → 用默认）
     if (data.difficulty) this.difficultyId = data.difficulty;
     this.world.setDifficulty(this.difficultyId);
     this.shop = new Shop(this.rng);
     this.shop.difficultyId = this.difficultyId;   // 噩梦分段涨价（第七轮）
     // 第四十七轮：读档路径同样恢复角色专属刷新费倍率
-    this.shop.rerollCostMul = this.player.def?.rerollCostMul ?? 1;
+    this.shop.rerollCostMul = this.player.char?.rerollCostMul ?? 1;
     // 第一百零八轮：读档路径同样挂天气系统
     this.weather = new WeatherSystem(this.rng);
+    this.weather.restore(data.weather);
     this.world.weather = this.weather;
     this.player.world = this.world;
 
@@ -4141,12 +4167,28 @@ export class Game {
     this._bindPlayerSkillEvents();
     this._spawnPet();
 
-    // 还原成长
-    const p = this.player;
+    this._restoreMember(this.player,data);
+    this._resumeRun(data,opts);
+  }
+
+  _restoreMember(p,data) {
+    if (Number.isFinite(data.x) && Number.isFinite(data.y)) { p.x=data.x; p.y=data.y; }
+    p.pact = PACTS.find(c=>c.id===data.pact)?.id;
+    p.creditDebt=Math.max(0,Number(data.creditDebt)||0);
+    p.creditWave=data.creditWave;
+    p.findTicket=!!data.findTicket;
+    p.huntReward=!!data.huntReward;
+    p.huntDiscount=!!data.huntDiscount;
+    p._armorWave=data.armorWave;
+    p.damageTaken=data.damageTaken || 0;
+    p.damageDealt=data.damageDealt || 0;
+    p.timeAlive=data.timeAlive || 0;
+    p.pendingLevelUps=data.pendingLevels || 0;
+    p.waveReport=Array.isArray(data.waveReport) ? data.waveReport : null;
     p.level = data.level;
     p.xp = data.xp;
     p.xpNeeded = data.xpNeeded;
-    p.materials = data.materials;
+    p.materials = data.materials ?? 0;
     p.kills = data.kills || 0;
 
     // 还原属性修正（flat / pct / curse）。
@@ -4158,11 +4200,17 @@ export class Game {
 
     // 还原武器
     p.weapons = [];
-    for (const w of data.weapons) p.addWeapon(w.id, w.level);
+    for (const w of data.weapons || []) {
+      const inst=p.addWeapon(w.id,w.level);
+      if (inst && w.waveStats) Object.assign(inst.waveStats,w.waveStats);
+    }
 
     // 还原道具
     p.items = new Map(data.items);
     p.upgradesTaken = new Map(data.upgrades);
+    p.apPierce = Math.min(5,p.items.get('ap_round') || 0);
+    if (p.hasItem('black_cape')) p.stats.addCapBonus('dodge',10);
+    rebuild(p);
 
     // 体检修复（第九十二轮）：恢复莱万汀的最终乘算裸字段与待领奖励。
     // 乘算做有限正数校验（同护盾的防 NaN 手法），脏值按 1 处理。
@@ -4205,14 +4253,6 @@ export class Game {
       };
       p.hitR = (p._hitRBase ?? p.radius * 0.72) * Math.pow(0.8, p.boons.hitboxStacks);
     }
-    this.pendingMidBossRewards = Math.floor(Number(data.pendingMidBossRewards) >= 0
-      ? Number(data.pendingMidBossRewards) : 0);
-    this.currentMidBossOptions = [];
-
-    this.world.pendingItemRewards = Array.isArray(data.pendingItemRewards)
-      ? data.pendingItemRewards.filter((r) => r && typeof r.id === 'string')
-      : [];
-
     // 还原血量
     p.hp = clamp(data.hp, 1, p.stats.get('maxHp'));
     p._lastMaxHp = p.stats.get('maxHp');
@@ -4228,7 +4268,14 @@ export class Game {
       ? Math.max(savedMaxShield, p.shield)
       : p.shield;
 
-    this.camera.snapTo(p.x, p.y);
+  }
+
+  _resumeRun(data,opts) {
+    this.pendingMidBossRewards = Math.max(0,Math.floor(Number(data.pendingMidBossRewards)||0));
+    this.currentMidBossOptions = [];
+    this.world.pendingItemRewards = Array.isArray(data.pendingItemRewards)
+      ? data.pendingItemRewards.filter(r => r && ITEMS.some(it=>it.id===r.id)) : [];
+    this.camera.snapTo(this.player.x, this.player.y);
 
     // 每波开始时清零的运行时标志（重试时尤其要清干净，
     // 否则上一波残留的 waveEnding / 待升级会立刻触发结算）
@@ -4243,39 +4290,33 @@ export class Game {
     // 不重打已结算的第 N 波（否则每轮"退出→继续"白赚一遍波次收入）。
     // 第九十四轮：重试本波**绕过**这个分支（见 opts.fromRetry 的说明）——
     // 否则波次快照若带 phase:'shop'，重试会变成开店且计时器不重置。
-    // ---- 第一百八十四轮：多人队伍恢复（用户："继续游戏应该是不兼容我们
-    // 的新多人模式"）—— retryWave 不走这里（它有全量重拉逻辑，双拉会
-    // 叠出重复队友）。必须在 shop/_beginWave 之前就位：开店分池和波次
-    // 的 players() 遍历都依赖队友在场。
-    if (!opts.fromRetry && Number(data.party) >= 2 && Array.isArray(data.mates) && data.mates.length > 0) {
-      window.__duo = true;
-      this.__duo = true;
-      this._partySize = Math.min(4, Number(data.party));
-      this._duoEnabled = true;
-      for (const m of data.mates) {
-        const pl = this._spawnPartner(this.player.characterId, m.characterId, m.slot || 2);
-        if (!pl) continue;
-        pl.level = Number(m.level) || 1;
-        pl.xp = Number(m.xp) || 0;
-        if (Number(m.xpNeeded) > 0) pl.xpNeeded = Number(m.xpNeeded);
-        try { restoreStatMods(pl.stats, m.stats); } catch { /* 老档无字段按裸装 */ }
-        pl.weapons = [];
-        for (const w of (Array.isArray(m.weapons) ? m.weapons : [])) pl.addWeapon(w.id, w.level);
-        pl.items = new Map(Array.isArray(m.items) ? m.items : []);
-        pl.upgradesTaken = new Map(Array.isArray(m.upgrades) ? m.upgrades : []);
-        pl.hp = clamp(Number(m.hp) || pl.maxHp, 1, pl.stats.get('maxHp'));
-        pl._lastMaxHp = pl.stats.get('maxHp');
-      }
-      this._bindPartyPilots(this._partySize);
-      // 原局 P1 也是 AI（全员猫娘）→ 读档后同样接管
-      if (data.p1Ai) window.NekoAgent?.pilot?.adopt(this);
+    this._partySize=clamp(Number(data.party)|0,1,4);
+    window.__duo=this.__duo=this._duoEnabled=this._partySize>=2;
+    for (let slot=2;slot<=this._partySize;slot++) {
+      const m=data.mates?.find?.(v=>v.slot===slot);
+      const pl=this._spawnPartner(this.player.characterId,m?.characterId,slot);
+      if (!m) continue;
+      if (m.t4CharId) grantExtraCharacter(pl,m.t4CharId);
+      this._restoreMember(pl,m);
     }
+    this._bindPartyPilots(this._partySize);
+    if (data.p1Ai && !opts.fromRetry) window.NekoAgent?.pilot?.adopt(this);
+    const shopRestored = this.shop.restore(data.shop,this._partySize);
+    const replay = opts.fromRetry || data.phase !== 'shop';
+    const start = replay && data.waveStart;
+    this.rng.state = start ? start.rng : data.rngState ?? this.rng.state;
+    this._prevBackgroundId = start ? start.prev : data.background ?? null;
+    this.comet.fired = !!(start ? start.fired : data.fired);
+    this.world._lastSpecialWave = start ? start.special : data.special;
     if (!opts.fromRetry && data.phase === 'shop') {
       // 第一百三十六轮：商店分支同样要拿到规整后的波次 —— 否则
       // this.waveIndex 保持旧值/undefined，店里"开始下一波"会算出 NaN
       this.waveIndex = Number.isInteger(data.waveIndex) && data.waveIndex >= 0
         ? data.waveIndex : 0;
-      this._openShop();
+      this.waveTimer=0;
+      this.waveTimeLeft=0;
+      if (data.background) this.renderer.backgroundId=data.background;
+      this._openShop(shopRestored);
       return;
     }
     // 第一百三十六轮：读档端兜底 —— 老档/坏档没有 waveIndex（或不是
@@ -4310,6 +4351,7 @@ export class Game {
     // 波次 BGM 已由 _applyRunData → _beginWave 按波数点好（含 Boss 波）。
     // 这里只负责解锁 + 补播被自动播放策略拦下的那次请求。
     audio.unlock();
+    if (data.phase==='shop') return;
 
     this.ui.clearOverlay();
     this.ui.showHud(true);
@@ -4358,6 +4400,9 @@ export class Game {
 const canvas = document.getElementById('game');
 const game = new Game(canvas);
 window.__game = game;
+if ((MOBILE || navigator.maxTouchPoints > 0) && !document.getElementById('flandre-btns')) {
+  game.syncTouch = installTouch(game);
+}
 game.start();
 
 // ============================================================
@@ -4573,6 +4618,7 @@ window.NekoAgent = {
         if (!g.player) return { ok: false, error: 'no player' };
         if (!Number.isInteger(i) || i < 0) return { ok: false, error: 'buyShopItem(i) needs a slot index ≥ 0' };
         const res = g.shop.buy(g.player, i);
+        if (res.ok) g._saveGame();
         return { ok: true, action: 'buyShopItem', slot: i, result: res ?? null };
       }
       return { ok: false, error: 'unreachable action branch' };

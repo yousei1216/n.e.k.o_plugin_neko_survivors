@@ -13,6 +13,8 @@ import { getDifficulty, difficultyList } from '../data/difficulty.js';
 // 第十六轮：角色选择界面要展示"能力 + 技能"
 import { getCharSkill } from '../data/char-skills.js';
 import { GAME_VERSION } from '../version.js';
+import { buildPanel, damagePanel, stallPanel, combinePreview } from './build-panel.js';
+import { ARCH_LABEL, weaponArch } from '../data/archetypes.js';
 import { sprites } from '../core/assets.js';
 // 第二百二十轮：扭蛋机界面
 import { GACHA_RARITIES } from '../systems/gacha.js';
@@ -1282,7 +1284,7 @@ export class UI {
         <div class="card upgrade-card card--rare" data-boon="${o.id}"
              style="--rc:${o.color};border-color:${o.color};box-shadow:0 0 0 1px ${o.color}55,0 0 18px ${o.color}33">
           <div class="card-head">
-            <div class="avatar" style="background:${o.color}2b;border-color:${o.color};color:#3a3150">${iconSvg(BOON_ICONS[o.id] || 'spark', 'card-ico')}</div>
+            <div class="avatar" data-sprite="reward:${o.id}" style="background:${o.color}2b;border-color:${o.color};color:#3a3150"><span class="glyph">${iconSvg(BOON_ICONS[o.id] || 'spark', 'card-ico')}</span></div>
             <div>
               <div class="card-name">${o.name}</div>
               <div class="card-role">中 Boss 能力</div>
@@ -1306,9 +1308,10 @@ export class UI {
   }
 
   // ---------------- 商店 ----------------
-  showShop({ player, shop, waveIndex, waveIncome, pendingRewards, onBuy, onReroll, onCombine, onLock, onNext, onSell, onTakeReward, onSellReward }) {
+  showShop({ player, shop, waveIndex, waveIncome, pendingRewards, onBuy, onReroll, onCombine, onLock, onNext, onSell, onTakeReward, onSellReward, errand, onChange }) {
     // 当前选中的武器槽（点了才显示"确认出售"，避免误触）
     let selected = -1;
+    let route='sweep', replace=-1, confirming=null;
 
     // 第一百六十轮：保留换行的 tip 转义（道具卡悬浮详情也要用，从下方
     // shop-char 段上提）。escAttr 会把换行压成空格，这里配合
@@ -1351,10 +1354,8 @@ export class UI {
       const income = waveIncome
         ? `<div class="sp-sec">
              <div class="sp-title">本波收入</div>
-             <div class="sp-row"><span class="sp-k">击杀掉落</span><span class="sp-v" style="color:var(--gold)">+${waveIncome.total - waveIncome.harvest - waveIncome.clear}</span></div>
-             ${waveIncome.harvest > 0 ? `<div class="sp-row"><span class="sp-k">收获属性</span><span class="sp-v" style="color:var(--gold)">+${waveIncome.harvest}</span></div>` : ''}
-             <div class="sp-row"><span class="sp-k">波次奖励</span><span class="sp-v" style="color:var(--gold)">+${waveIncome.clear}</span></div>
-             <div class="sp-row sp-total"><span class="sp-k">合计</span><span class="sp-v">+${waveIncome.total}</span></div>
+             ${[['战斗入账','collected'],['清场','cleanup'],['收获','harvest'],['波次奖励','clear'],['利息','interest'],['合计','total']]
+               .filter(([,key])=>waveIncome[key]>0).map(([name,key])=>`<div class="sp-row ${key==='total'?'sp-total':''}"><span class="sp-k">${name}</span><span class="sp-v">+${Math.round(waveIncome[key]*10)/10}</span></div>`).join('')}
            </div>`
         : '';
 
@@ -1418,7 +1419,9 @@ export class UI {
       const offerHtml = visibleOffers.map((o, i) => {
         if (!o) return '<div></div>';
         const locked = shop.locked.has(i);
-        const afford = player.materials >= o.price && !o.sold;
+        const quote = shop.quote(player,i);
+        const price = quote?.price ?? shop.priceFor(player,o.price);
+        const afford = player.materials >= price && !o.sold;
         const isWeapon = o.kind === 'weapon';
         const tier = isWeapon ? o.data.tier : itemTier(o.data);
         const tierName = isWeapon ? TIER_NAMES[tier] : ['', '普通', '精良', '稀有'][tier];
@@ -1518,19 +1521,22 @@ export class UI {
               <div class="avatar" data-sprite="${isWeapon ? 'weapon' : 'item'}:${o.data.id}" style="background:${o.data.color}22;border-color:${o.data.color};color:${o.data.color}">${o.data.glyph}</div>
               <div>
                 <div class="card-name">${o.data.name}</div>
-                <div class="card-role">${isWeapon ? `武器 · ${behavior}` : '道具'}${ownedCount ? ` · 已有 ${ownedCount}` : ''}</div>
+                <div class="card-role">${isWeapon ? `${ARCH_LABEL[weaponArch(o.data)] ?? '武器'} · ${behavior}` : '道具'}${ownedCount ? ` · 已有 ${ownedCount}` : ''}</div>
               </div>
             </div>
             <div class="card-desc">${o.data.desc}</div>
             <div class="card-stats">${effectHtml}</div>
             <div class="shop-foot" style="margin-top:10px">
-              <span class="price-tag ${o.sold ? 'sold' : afford ? 'ok' : 'no'}" style="position:static">${o.price} 材料</span>
+              <span class="price-tag ${o.sold ? 'sold' : afford ? 'ok' : 'no'}" style="position:static">${price} 材料</span>
               ${afford || o.sold ? '' : '<span class="hint" style="color:var(--red)">材料不足</span>'}
             </div>
             <div style="display:flex;gap:6px;margin-top:8px">
-              <button class="btn small" data-buy="${i}" ${o.sold || !afford ? 'disabled' : ''}>${o.sold ? '已售出' : '购买'}</button>
+              <button class="btn small" data-buy="${i}" ${o.sold || !afford || quote?.full && !quote.owned ? 'disabled' : ''}>${o.sold ? '已售出' : quote.full ? (quote.owned?'升级':'已满'):'购买'}</button>
               <button class="btn small ${locked ? 'primary' : ''}" data-lock="${i}" ${o.sold ? 'disabled' : ''}>${locked ? '解锁' : '锁定'}</button>
             </div>
+            ${quote?.recipe?`<div class="hint">${combinePreview(player,o.data,getWeapon(quote.recipe.to),1)}</div>
+              <button class="btn small" data-fuse="${i}" ${player.materials<quote.combined?'disabled':''}>合成 · ${quote.combined}（含 ${quote.recipe.cost}）${player.findWeapons(quote.recipe.to).length?' · 空出 1 栏':''}</button>`:''}
+            ${quote?.credit?`<button class="btn small" data-credit="${i}">赊购 · 下波还 ${Math.round((quote.credit+3)*100)/100}</button>`:''}
           </div>`;
       }).join('');
 
@@ -1553,7 +1559,7 @@ export class UI {
                 <div class="avatar" data-sprite="weapon:${w.def.id}" style="background:${w.def.color}22;border-color:${w.def.color};color:${w.def.color}">${w.def.glyph}</div>
                 <div>
                   <div class="card-name">${w.def.name} × 2</div>
-                  <div class="card-role">合成 → <span style="color:${target.color}">${target.name}</span></div>
+                  <div class="card-role">合成 → ${combinePreview(player,w.def,target,2)}</div>
                 </div>
               </div>
               <div class="card-desc">${target.desc}</div>
@@ -1574,7 +1580,7 @@ export class UI {
       // 武器栏（每格可点击出售）
       // 第五轮：格子按**品质**发光描边（白/蓝/紫/金），鼠标悬浮看详细数据
       const tray = [];
-      for (let i = 0; i < 6; i++) {
+        for (let i = 0; i < player.weaponLimit; i++) {
         const w = player.weapons[i];
         if (w) {
           const combinable = RECIPE_MAP[w.def.id] && player.findWeapons(w.def.id).length >= 2;
@@ -1612,12 +1618,14 @@ export class UI {
         : '';
 
       const rerollCost = shop.rerollCost;
-      const canReroll = player.materials >= rerollCost;
+      const canReroll = player.materials >= rerollCost && shop.locked.size < 4;
 
       // ---- 宝箱奖励待领取（用户要求：可以选择拥有他或者卖掉换钱）----
       const rewards = pendingRewards || [];
       const rewardHtml = rewards.length === 0 ? '' : `
-        <div class="sec-label" style="color:var(--gold)">宝箱战利品（${rewards.length} 件 · 选择留下或卖掉）</div>
+        <div class="sec-label" style="color:var(--gold)">宝箱战利品（${rewards.length} 件 · 选择留下或卖掉）
+          <button class="btn small" data-act="sell-loot">全部卖出 +${Math.round(rewards.reduce((s,r)=>s+r.sellValue,0)*(player.boons?.matGain ?? 1)*100)/100}</button>
+        </div>
         <div class="char-grid">
           ${rewards.map((r, i) => {
             const def = getItemDef(r.id);
@@ -1635,7 +1643,7 @@ export class UI {
                 <div class="card-desc">${desc}</div>
                 <div style="display:flex;gap:6px;margin-top:10px;align-items:center">
                   <button class="btn small primary" data-take-reward="${i}">留下</button>
-                  <button class="btn small danger" data-sell-reward="${i}">卖掉 +${r.sellValue}</button>
+                  <button class="btn small danger" data-sell-reward="${i}">卖掉 +${Math.round(r.sellValue*(player.boons?.matGain ?? 1)*100)/100}</button>
                 </div>
               </div>`;
           }).join('')}
@@ -1658,6 +1666,10 @@ export class UI {
           <div class="hint">鼠标放上看能力 / 技能</div>
         </div>`;
 
+      const previous=this.el.overlay.querySelector('.shop-screen');
+      const open=new Set([...this.el.overlay.querySelectorAll('details[open]')].map(el=>el.querySelector('summary')?.textContent.split(/[ ·　]/)[0]));
+      const scroll=previous?.scrollTop ?? 0;
+      const overlayScroll=this.el.overlay.scrollTop;
       this.el.overlay.innerHTML = `
         <div class="screen shop-screen">
           <div class="shop-head">
@@ -1672,9 +1684,12 @@ export class UI {
             ${charPanel}
             <div class="shop-main">
               ${rewardHtml}
-              <div class="sec-label">武器栏（最多 6 把 · 点击可出售）</div>
+              ${stallPanel(player,shop,errand,route,replace)}
+              <div class="sec-label">武器栏（最多 ${player.weaponLimit} 把 · 点击可出售）</div>
               <div class="weapon-tray">${tray.join('')}</div>
               ${sellBar}
+              ${buildPanel(player)}
+              ${damagePanel(player)}
 
               <div class="sec-label">商品</div>
               <div class="char-grid">${offerHtml}</div>
@@ -1691,20 +1706,48 @@ export class UI {
               <button class="btn" data-act="reroll" ${canReroll ? '' : 'disabled'}>刷新（${rerollCost} 材料）</button>
               <span class="hint">🔒 锁定的商品会在下一家商店保留</span>
             </div>
-            <button class="btn primary" data-act="next">进入第 ${waveIndex + 2} 波</button>
+            <button class="btn primary" data-act="next">进入第 ${waveIndex + 2} 波${rewards.length?` · 保留 ${Math.min(12,rewards.length)} 件${rewards.length>12?'，多余折价':''}`:''}</button>
           </div>
         </div>
       `;
 
       // 事件绑定
-      this.el.overlay.querySelectorAll('[data-buy]').forEach((b) => {
-        b.onclick = () => { onBuy(Number(b.dataset.buy)); render(); };
+      const root=this.el.overlay;
+      for(const el of root.querySelectorAll('details')) el.open=open.has(el.querySelector('summary')?.textContent.split(/[ ·　]/)[0]);
+      root.querySelector('.shop-screen').scrollTop=scroll;
+      root.scrollTop=overlayScroll;
+      const bind=(sel,fn)=>root.querySelectorAll(sel).forEach(b=>{b.onclick=()=>{fn(b); render();};});
+      const sellLoot=root.querySelector('[data-act="sell-loot"]');
+      if (sellLoot) sellLoot.onclick=()=>{
+        if (!sellLoot.dataset.confirmed) {
+          sellLoot.dataset.confirmed='1'; sellLoot.textContent='确认卖出全部战利品'; return;
+        }
+        onSellReward('all'); render();
+      };
+      for (const [key,mode] of [['buy','upgrade'],['fuse','combine'],['credit','credit']]) {
+        bind(`[data-${key}]`,b=>{onBuy(Number(b.dataset[key]),mode); replace=selected=-1;});
+      }
+      bind('[data-job]',()=>{shop.order=shop.order?null:errand;});
+      bind('[data-trade]',()=>{if(shop.trade(player,route,replace)) this.toast('新武器已装备','good'); replace=selected=-1;});
+      for(const key of ['route','replace']) {
+        const el=root.querySelector(`[data-${key}]`);
+        if(el) el.onchange=()=>{ if(key==='route') route=el.value; else replace=Number(el.value); render(); };
+      }
+      root.querySelectorAll('[data-pact]').forEach(b=>{
+        b.onclick=()=>{
+          if(confirming!==b) {
+            if (confirming) confirming.textContent='签约';
+            confirming=b; b.textContent=`确认 −${shop.pactPrice}`; return;
+          }
+          if (shop.buyPact(player,b.dataset.pact)) this.toast('签约成功 · 仅本人生效','good');
+          confirming=null; render();
+        };
       });
       this.el.overlay.querySelectorAll('[data-lock]').forEach((b) => {
         b.onclick = () => { onLock(Number(b.dataset.lock)); render(); };
       });
       this.el.overlay.querySelectorAll('[data-combine]').forEach((b) => {
-        b.onclick = () => { onCombine(b.dataset.combine); render(); };
+        b.onclick = () => { onCombine(b.dataset.combine); replace=selected=-1; render(); };
       });
       const rr = this.el.overlay.querySelector('[data-act="reroll"]');
       if (rr) rr.onclick = () => { onReroll(); render(); };
@@ -1728,7 +1771,7 @@ export class UI {
         confirmSell.onclick = () => {
           const w = player.weapons[selected];
           if (w && onSell) onSell(w);
-          selected = -1;
+          replace=selected = -1;
           render();
         };
       }
@@ -1753,6 +1796,7 @@ export class UI {
       live.last = sig();        // 201 轮：每次重绘后记下签名，tickShop 只在签名变了才重绘
       live.redraw = render;
       this._shopLive = live;    // （_mount/clearOverlay 会清掉它，所以每次渲染后重新挂上）
+      onChange?.();
     };
 
     render();
@@ -1855,6 +1899,8 @@ export class UI {
         <div class="result-stats">
           ${rows.map(([k, v]) => `<div class="result-stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('')}
         </div>
+        ${!win && player.recentHits?.length ? `<div class="build-book">倒下前 5 秒（含护盾吸收） · ${player.recentHits.filter(h=>(player.downAt ?? player.timeAlive)-h.t<=5).map(h=>`${escAttr(h.kind)} −${Math.round(h.amount*10)/10}`).join('　') || '无直接伤害'}</div>`:''}
+        ${damagePanel(player)}
         ${canRetry ? '<div class="sub" style="margin-top:14px;opacity:.75">重试会回到这一波刚开局的样子（等级、武器、材料都保留）。</div>' : ''}
         <div class="btn-row">
           ${retryBtn}
@@ -1898,6 +1944,8 @@ export class UI {
         <h2 class="pause-title">已暂停</h2>
         <div class="sub">当前属性一览</div>
         <div class="result-stats">${rows.join('')}</div>
+        ${buildPanel(player)}
+        ${damagePanel(player)}
         <div style="margin-top:16px;text-align:left">
           <div class="sub" style="margin-bottom:6px">设置</div>
           <div style="display:flex;align-items:center;gap:12px">
@@ -1915,7 +1963,7 @@ export class UI {
           ${onTogglePilot ? `<button class="btn" data-act="toggle-pilot" style="${pilotOn ? 'border-color:#ff9ec7;color:#ff9ec7;background:#ff9ec722' : ''}">🐾 猫娘帮你玩：${pilotOn ? '开（她正在打）' : '关'}</button>` : ''}
           <button class="btn primary" data-act="resume">继续游戏</button>
           <button class="btn" data-act="quit">放弃本局</button>
-          <button class="btn danger" data-act="exit">关闭游戏</button>
+          <button class="btn danger" data-act="exit">关闭游戏（下次从本波开头继续）</button>
         </div>
       </div>
     `);

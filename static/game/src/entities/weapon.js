@@ -36,7 +36,7 @@ function rescueDownedAllies(player, world, x, y, range) {
     const dx = ally.x - x, dy = ally.y - y;
     const rr = range + 40;   // 与弹道救援同款 +40 容差
     if (dx * dx + dy * dy > rr * rr) continue;
-    const revived = ally.rescueHit();
+    const revived = ally.rescueHit(player);
     // gate 刚置位（=0.2）说明这一刀真的计了数，不是 0.2s 内的重复命中
     if (revived) {
       world.fx?.nova?.(ally.x, ally.y, 26, '#7cf3c4');
@@ -62,6 +62,7 @@ export class WeaponInstance {
     this.justFired = false;
     this.kills = 0;
     this.damageDealt = 0;
+    this.waveStats = {damage:0,boss:0,kills:0};
   }
 
   get id() { return this.def.id; }
@@ -170,6 +171,7 @@ export class WeaponInstance {
     const asMul = (1 + s.attackSpeed / 100) * charAs * wxAtk;
     const base = (this.def.cooldown ?? 1) * this.levelCooldownMul;
     let cd = Math.max(0.06, base / Math.max(0.2, asMul));
+    if (player.effects?.rescue > 0) cd /= 1.3;
     // 第二百一十四轮：濡湿小镰刀 —— 近战武器攻击间隔 -20%
     if (this.def.kind === 'melee' && player.hasItem?.('wet_scythe')) cd *= 0.8;
     return cd;
@@ -207,6 +209,9 @@ export class WeaponInstance {
     if (this.def.kind !== 'melee' && player.hasItem?.('smart_wand')) {
       r *= 1.3;
     }
+    if (player.pact === 'night') r *= 0.75;
+    if (this.def.behavior==='nova' && player.routes?.chain>=4) r *= 1.25;
+    if (player.hasItem?.('cat_territory')) r *= 1 + Math.min(0.3, (player.effects?.still || 0)*0.06);
     return r;
   }
 
@@ -400,7 +405,7 @@ export class WeaponInstance {
           // 第一百一十五轮：穿甲弹（player.apPierce）叠在武器自带穿透上
           pierce: (def.pierce ?? 0) + (player.apPierce ?? 0),
           itemPierce: player.apPierce ?? 0, radius: 6,
-          color: def.color, owner: this, kind: def.kind,
+          color: def.color, owner: this, ownerPlayer: player, kind: def.kind,
           behavior: 'shot',
         });
         world.fx.muzzle(player.x + Math.cos(facing) * 14, player.y + Math.sin(facing) * 14, facing, def.color, 0.9, { player: true });
@@ -420,7 +425,7 @@ export class WeaponInstance {
             speed: def.speed ?? 400, damage: dmg, range,
             pierce: (def.pierce ?? 0) + (player.apPierce ?? 0),
             itemPierce: player.apPierce ?? 0, radius: 6,
-            color: def.color, owner: this, kind: def.kind,
+            color: def.color, owner: this, ownerPlayer: player, kind: def.kind,
             behavior: 'shot',
           });
         }
@@ -436,7 +441,7 @@ export class WeaponInstance {
           speed: def.speed ?? 300, damage: dmg, range,
           pierce: (def.pierce ?? 0) + (player.apPierce ?? 0),
           itemPierce: player.apPierce ?? 0, radius: 7,
-          color: def.color, owner: this, kind: def.kind,
+          color: def.color, owner: this, ownerPlayer: player, kind: def.kind,
           behavior: 'homing', homing: def.homing ?? 3,
           explosionRadius: def.explosionRadius ?? 0,
         });
@@ -453,8 +458,8 @@ export class WeaponInstance {
           // 弹跳自带 0 穿透 —— 但穿甲弹照样给（用户：远程攻击可穿透）
           pierce: player.apPierce ?? 0,
           itemPierce: player.apPierce ?? 0, radius: 6,
-          color: def.color, owner: this, kind: def.kind,
-          behavior: 'bounce', bounces: def.bounces ?? 3, bounced: 0,
+          color: def.color, owner: this, ownerPlayer: player, kind: def.kind,
+          behavior: 'bounce', bounces: (def.bounces ?? 3) + (player.routes?.chain>=4 ? 2 : 0), bounced: 0,
         });
         break;
       }
@@ -495,13 +500,13 @@ export class WeaponInstance {
         let fromX = player.x, fromY = player.y;
         const hitIds = new Set();
         const chainRange = def.chainRange ?? 150;
-        const maxChains = def.chains ?? 4;
+        const maxChains = (def.chains ?? 4) + (player.routes?.chain >= 4 ? 2 : 0);
         const points = [{ x: player.x, y: player.y }];
         for (let i = 0; i < maxChains && current; i++) {
           if (hitIds.has(current.id)) break;
           hitIds.add(current.id);
           points.push({ x: current.x, y: current.y });
-          world.dealDamage(player, this, current, dmg, { knockback: 30, fromX, fromY });
+          world.dealDamage(player, this, current, i===0 && player.routes?.chain>=6 ? dmg*1.8 : dmg, { knockback: 30, fromX, fromY });
           fromX = current.x; fromY = current.y;
           current = world.grid.nearest(fromX, fromY, chainRange, (e) => e.isEnemy && !e.dead && !hitIds.has(e.id));
         }

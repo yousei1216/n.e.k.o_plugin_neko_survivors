@@ -6,9 +6,10 @@
 
 import { WEAPONS, RECIPES, RECIPE_MAP, getWeapon, weaponsByTier, LEGENDARY_BASE_PRICE } from '../data/weapons.js';
 import { ITEMS, getItem, itemTier } from '../data/items.js';
-import { MAX_WEAPONS } from '../entities/player.js';
 import { weaponArch, itemArch, archWeightMul, characterArch } from '../data/archetypes.js';
 import { effectiveLuck } from '../core/stats.js';
+import { ROUTES } from '../data/builds.js';
+import { signPact } from './builds.js';
 
 export const SHOP_SLOTS = 4;
 
@@ -126,6 +127,93 @@ export class Shop {
     // 当前难度 id（第七轮）。由 main.js 在开局/读档时写入，
     // 只用于 priceWaveMul 的噩梦分段涨价；默认 null = 走通用公式。
     this.difficultyId = null;
+    this.visitors = new Set();
+    this.purchases = new Set();
+    this.freeRefresh = new Set();
+    this.order = null;
+  }
+
+  snapshot() {
+    return {
+      offers:this.offers.map(o=>({kind:o.kind,id:o.id,price:o.price,meta:o.meta,sold:o.sold,pawMark:!!o.pawMark})),
+      locked:[...this.locked], rerollCount:this.rerollCount, mateRerolls:[...this.mateRerolls],
+      visitors:[...this.visitors], purchases:[...this.purchases], freeRefresh:[...this.freeRefresh],
+      order:this.order, currentWave:this.currentWave,
+    };
+  }
+
+  restore(data, size) {
+    if (!Array.isArray(data?.offers) || data.offers.length !== size*SHOP_SLOTS) return false;
+    const offers=[];
+    for (const o of data.offers) {
+      const def = o?.kind==='weapon' ? getWeapon(o.id) : getItem(o?.id);
+      if (!def || !Number.isFinite(o.price) || o.price<0) return false;
+      const offer=new ShopOffer(o.kind,def,o.price,o.meta);
+      offer.sold=!!o.sold;
+      offer.pawMark=!!o.pawMark;
+      offers.push(offer);
+    }
+    this.offers=offers;
+    this.currentWave=data.currentWave;
+    this.rerollCount=data.rerollCount || 0;
+    this.mateRerolls=new Map(data.mateRerolls);
+    for (const k of ['locked','visitors','purchases','freeRefresh']) this[k]=new Set(data[k]);
+    this.order=data.order ?? null;
+    return true;
+  }
+
+  // 每位买家独立报价。优惠券不影响手续费、其他玩家或共享钱款。
+  priceFor(p, price) { return p.pact==='coupon' ? Math.ceil(price*0.7) : price; }
+
+  get pactPrice() { return [4,11].includes(this.currentWave) ? (this.currentWave===4 ? 24 : 42) : null; }
+  buyPact(p,id) {
+    const price=this.pactPrice;
+    if (!price || p.materials<price || !signPact(p,id)) return false;
+    p.materials-=price;
+    return true;
+  }
+  choosePact(p) {
+    if (!this.pactPrice || p.pact || p.materials<this.pactPrice+45) return;
+    // AI 不自动售出装备、签限栏或放大承伤的契约。
+    const choice = p.stats.values.critChance>=35 && p.stats.values.range>=35 ? 'night' :
+      (this.currentWave===4 ? 'coupon' : null);
+    if (choice) this.buyPact(p, choice);
+  }
+
+  useTicket(p) {
+    if (!p.findTicket) return;
+    const route = Object.keys(ROUTES).sort((a,b)=>(p.routes[b]||0)-(p.routes[a]||0))[0];
+    // 满栏只替换落单的低阶武器，保留已有的羁绊。
+    const i = p.weapons.findIndex(w=>w.tier<3 && p.routes[weaponArch(w.def)]===1 && weaponArch(w.def)!==route);
+    const q = this.tradeQuote(p,route,i);
+    if (q?.allowed && (!q.old || q.old.tier < q.def.tier)) this.trade(p,route,i);
+  }
+
+  // 满栏每店有一次跨流派换购；快递奖励允许主动指定路线及空栏购买。
+  tradeQuote(p, route, index) {
+    if (this.purchases.has(p.characterId) || (!p.findTicket && p.hasWeaponSlot)) return null;
+    const tier = this.currentWave < 3 ? 1 : this.currentWave < 7 ? 2 : 3;
+    const pool = weaponsByTier(tier);
+    const outside = pool.filter(d=>!p.routes?.[weaponArch(d)]);
+    const choices = outside.length ? outside : pool;
+    const def = p.findTicket && Object.hasOwn(ROUTES, route)
+      ? WEAPONS.find(d=>weaponArch(d)===route && d.tier===tier)
+      : choices[((this.rng.seed>>>0)+this.currentWave)%choices.length];
+    if (!def) return null;
+    const old = !p.hasWeaponSlot ? p.weapons[index] : null;
+    const price=this.priceFor(p,Math.round([0,9,16,26][tier]*this.priceWaveMul*PRICE_GLOBAL_MUL));
+    const refund=old ? this.sellValue(old) : 0;
+    return {def,price,refund,old,net:price-refund,allowed:(p.hasWeaponSlot || !!old) && p.materials>=price-refund};
+  }
+  trade(p,route,index) {
+    const q=this.tradeQuote(p,route,index);
+    if (!q?.allowed) return false;
+    if (q.old) p.removeWeapon(q.old);
+    p.addWeapon(q.def.id);
+    p.materials-=q.net;
+    this.purchases.add(p.characterId);
+    p.findTicket=false;
+    return true;
   }
 
   /**
@@ -148,11 +236,12 @@ export class Shop {
    */
   rerollCostFor(slotIndex = 0) {
     const k = this._segOf(slotIndex);
+    if (this.freeRefresh.has(k)) return 0;
     const n = k === 0 ? this.rerollCount : (this.mateRerolls.get(k) ?? 0);
     // 第四十七轮：rerollCostMul（悠怡萌妹 0.5 = 刷新费减半），向上取整
     // 保证材料是整数；其他角色 undefined → ×1 原价。
     const base = this.rerollBaseCost + this._waveRerollBonus + n * 2;
-    return Math.ceil(base * (this.rerollCostMul ?? 1));
+    return Math.ceil(base * (this.buyers?.[k]?.char?.rerollCostMul ?? (k===0 ? this.rerollCostMul : 1) ?? 1));
   }
 
   /** 槽位下标所属的段（0 = P1，1..3 = 队友） */
@@ -222,6 +311,11 @@ export class Shop {
    * （之前 _beginWave 里清锁，导致锁了等于没锁）。
    */
   roll(player, waveIndex) {
+    this.currentWave = waveIndex;
+    this.purchases.clear();
+    this.visitors.clear();
+    this.freeRefresh.clear();
+    this.order = null;
     // 保留锁定槽位
     const kept = [];
     for (let i = 0; i < this.offers.length; i++) {
@@ -435,6 +529,8 @@ export class Shop {
     // 第一百三十四轮：Boss 专属掉落红品（小鱼干等 8 件）同理排除。
     const pool = ITEMS.filter((it) => {
       if (it.flandreOnly || it.bossDropOnly) return false;
+      if (it.id==='rescue_ribbon' && !player.duoMode) return false;
+      if (it.id==='overheat' && !player.routes?.turret) return false;
       const count = player.items.get(it.id) || 0;
       return count < (it.maxStacks ?? 99);
     });
@@ -487,10 +583,37 @@ export class Shop {
   /**
    * @returns {{ok:boolean, reason?:string, offer?:ShopOffer, combo?:object}}
    */
-  buy(player, slotIndex) {
+  quote(player, slotIndex) {
+    const o = this.offers[slotIndex];
+    if (!o || o.sold) return null;
+    const price=Math.ceil(this.priceFor(player,o.price)*(player.huntDiscount ? 0.9 : 1));
+    const full=o.kind==='weapon' && !player.hasWeaponSlot;
+    const owned=full && player.findWeapons(o.id).length>0;
+    const recipe=owned && RECIPE_MAP[o.id];
+    const short=Math.max(0,price-player.materials);
+    return {price,full,owned,recipe,combined:recipe ? price+recipe.cost : null,
+      credit:short>0 && short<=15 && (!full||owned) && player.hasItem?.('fish_credit')
+        && !player.creditDebt && player.creditWave!==this.currentWave ? short : 0};
+  }
+
+  buy(player, slotIndex, mode='auto') {
     const offer = this.offers[slotIndex];
     if (!offer || offer.sold) return { ok: false, reason: '该商品已售出' };
-    if (player.materials < offer.price) return { ok: false, reason: '材料不足' };
+    if (this.buyers && this.buyers[this._segOf(slotIndex)]!==player) return {ok:false,reason:'其他队员的货架'};
+    const q=this.quote(player,slotIndex);
+    if (q.full && !q.owned) return {ok:false, reason:'武器栏已满，请先出售或换购'};
+    if (mode==='combine' && (!q.recipe || player.materials<q.combined)) return {ok:false,reason:'无法合成'};
+    const credit = mode==='credit' ? q.credit : 0;
+    const price = q.price-credit;
+    if (player.materials < price) return { ok: false, reason: '材料不足' };
+    const finish = result => {
+      player.materials -= price;
+      player.huntDiscount=false;
+      if (credit) { player.creditWave=this.currentWave; player.creditDebt=credit+3; }
+      offer.sold=true;
+      this.locked.delete(slotIndex);
+      return this._finishBuy(player,{ok:true,offer,...result},slotIndex);
+    };
 
     if (offer.kind === 'weapon') {
       const owned = player.findWeapons(offer.data.id);
@@ -500,41 +623,30 @@ export class Shop {
       //   2) 否则如果已有同名武器 → 升级它
       //   3) 否则买不了
       if (!player.hasWeaponSlot) {
-        if (owned.length >= 1 && RECIPE_MAP[offer.data.id]) {
-          const auto = this._tryAutoCombine(player, offer);
-          if (auto) {
-            player.materials -= offer.price;
-            offer.sold = true;
-            return this._finishBuy(player, { ok: true, offer, ...auto }, slotIndex);
-          }
+        if ((mode==='auto' || mode==='combine') && q.recipe) {
+          const auto = this._tryAutoCombine(player, offer, price);
+          if (auto) return finish(auto);
         }
         if (owned.length > 0) {
-          player.materials -= offer.price;
-          offer.sold = true;
           owned[0].level++;
-          return this._finishBuy(player, { ok: true, offer, weapon: owned[0], upgraded: true }, slotIndex);
+          return finish({weapon:owned[0],upgraded:true});
         }
         return { ok: false, reason: '武器栏已满（最多 6 把），先卖掉一把' };
       }
     }
 
-    player.materials -= offer.price;
-    offer.sold = true;
-
     if (offer.kind === 'weapon') {
       const inst = player.addWeapon(offer.data.id, 1);
-      return this._finishBuy(player, { ok: true, offer, weapon: inst }, slotIndex);
+      return inst ? finish({weapon:inst}) : {ok:false,reason:'武器栏已满'};
     }
     // 体检修复（第九十二轮）：addItem 在达 maxStacks 时返回 false
     // （player.js:206）。此前忽略返回值 → 照样扣材料、标 sold、
     // 货架空格，玩家却拿不到道具（血之契约双份货架/锁定格跨店两种
     // 路径都能白扣钱）。现在退款回滚，与 tryStealItem 的处理对齐。
     if (!player.addItem(offer.data.id)) {
-      player.materials += offer.price;
-      offer.sold = false;
       return { ok: false, reason: '已达叠加上限' };
     }
-    return this._finishBuy(player, { ok: true, offer }, slotIndex);
+    return finish({});
   }
 
   /**
@@ -607,7 +719,7 @@ export class Shop {
     const candidates = [];
     for (let i = 0; i < this.offers.length; i++) {
       const o = this.offers[i];
-      if (o && !o.sold && o.kind === 'item') candidates.push(o);
+      if (i<SHOP_SLOTS && o && !o.sold && o.kind === 'item' && !o.data.optIn && !o.data.curse) candidates.push(o);
     }
     if (candidates.length === 0) return null;
 
@@ -621,6 +733,7 @@ export class Shop {
     }
     for (const offer of order) {
       if (!player.addItem(offer.data.id)) continue;
+      this.locked.delete(this.offers.indexOf(offer));
       // 偷到手 → 从货架上消失（免费，所以不扣材料）
       offer.sold = true;
       // 偷完如果货架空了，走和"买空"同一条自动补货路径，
@@ -685,11 +798,11 @@ export class Shop {
    *
    * 材料不够合成费时返回 null（那就退化成普通升级）。
    */
-  _tryAutoCombine(player, offer) {
+  _tryAutoCombine(player, offer, price = offer.price) {
     const recipe = RECIPE_MAP[offer.data.id];
     if (!recipe) return null;
     // 买这把需要的钱 + 合成费
-    if (player.materials < offer.price + recipe.cost) return null;
+    if (player.materials < price + recipe.cost) return null;
 
     const owned = player.findWeapons(offer.data.id);
     if (owned.length < 1) return null;
@@ -763,10 +876,14 @@ export class Shop {
    */
   reroll(player, slotIndex = 0) {
     const k = this._segOf(slotIndex);
+    if (this.buyers && this.buyers[k] !== player) return {ok:false,reason:'其他队员的货架'};
+    if (this.locked.size && this.offers.slice(k*4,k*4+4).every((o,i)=>!o.sold && this.locked.has(k*4+i)))
+      return {ok:false, reason:'请先解锁一个商品'};
     const cost = this.rerollCostFor(slotIndex);
     if (player.materials < cost) return { ok: false, reason: '材料不足' };
     player.materials -= cost;
-    if (k === 0) this.rerollCount++;
+    if (this.freeRefresh.has(k)) this.freeRefresh.delete(k);
+    else if (k === 0) this.rerollCount++;
     else this.mateRerolls.set(k, (this.mateRerolls.get(k) ?? 0) + 1);
     const from = k * SHOP_SLOTS, to = from + SHOP_SLOTS;
     // 保留锁定（锁只存在于 P1 段，但按下标通用处理）
@@ -799,6 +916,7 @@ export class Shop {
   }
 
   sellWeapon(player, weaponInst) {
+    if (!player.weapons.includes(weaponInst)) return 0;
     const value = this.sellValue(weaponInst);
     player.removeWeapon(weaponInst);
     player.materials += value;

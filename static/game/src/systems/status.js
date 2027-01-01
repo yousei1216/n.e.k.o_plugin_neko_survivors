@@ -38,6 +38,18 @@ export const STATUS = {
   chillMaxSlow: 0.5,      // 寒意满时线性减速（速度 ×0.5）
 };
 
+// 流星、天彗龙和内讧沿用各自的护甲规则。击杀按地形伤害归给最近的存活者，
+// 不给武器记伤害，也不触发武器命中特效。
+export function environmentHit(world, target, damage, pierceArmor = true) {
+  if (!target || target.dead) return 0;
+  const result = target.takeDamage(damage, { pierceArmor });
+  if (result?.killed) {
+    const owner = world.nearestPlayerTo(target.x, target.y);
+    if (owner) world._onKill(owner, target, null);
+  }
+  return result?.dealt ?? 0;
+}
+
 export function ensureStatus(e) {
   if (!e.st) {
     e.st = {
@@ -127,6 +139,8 @@ export function isBurning(e) { return !!(e.st && e.st.burnT > 0); }
 export function tickStatus(e, dt, world) {
   const st = e.st;
   if (!st) return;
+  if (st.steamCd>0) st.steamCd-=dt;
+  if (st.yarnCd>0) st.yarnCd-=dt;
 
   if (st.slowT > 0) { st.slowT -= dt; if (st.slowT <= 0) { st.slowT = 0; st.slowMul = 1; } }
   if (st.freezeImmune > 0) st.freezeImmune -= dt;
@@ -203,10 +217,10 @@ export function applyWeaponStatus(world, player, weapon, target) {
   const src = { player, weapon };
   const mul = weapon.computeStatusMul ? weapon.computeStatusMul(player) : 1;
   if (def.ignite) {
-    const fresh = applyIgnite(target, def.ignite.dps * mul, def.ignite.dur, src, 0);
+    const fresh = applyIgnite(target, def.ignite.dps * mul, def.ignite.dur * (player?.routes?.fire >= 2 ? 1.3 : 1), src, 0);
     if (fresh) world.fx?.emberOn?.(target.x, target.y, target.radius, 4);
   }
   if (def.slow) applySlow(target, def.slow.mul, def.slow.dur);
   if (def.bite) applyFrostbite(target, def.bite.dps * mul, def.bite.dur, src);
-  if (def.chill) applyChill(target, def.chill, src, world);
+  if (def.chill) applyChill(target, def.chill * (player?.routes?.ice >= 2 ? 1.25 : 1), src, world);
 }

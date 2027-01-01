@@ -16,6 +16,7 @@
 // ============================================================
 
 import { RNG } from '../core/rng.js';
+import { environmentHit } from './status.js';
 // 第一百六十二轮：移动端天气视觉密度档位（桌面 MOBILE=false，数量全部不变）
 import { MOBILE } from '../core/mobile.js';
 import { WEATHER_DEFS, WEATHER_MAP } from '../data/weather.js';
@@ -75,6 +76,23 @@ export class WeatherSystem {
   }
 
   get def() { return WEATHER_MAP[this.id]; }
+
+  // 只保存影响下一波的状态。余烬中的敌人引用和屏幕雨滴不跨波。
+  snapshot() {
+    const state={rngState:this.rng.state};
+    for (const k of ['phase','id','t','dur','cd','rollAcc','announceT','visT','metAcc','dotAcc',
+      'meteors','typhoons','fogClouds','fadeT','_fadeDur']) state[k]=this[k];
+    return state;
+  }
+
+  restore(state) {
+    if (!state || (state.id && !WEATHER_MAP[state.id])) return;
+    for (const key of Object.keys(this.snapshot())) {
+      if (key!=='rngState' && key in state) this[key]=state[key];
+    }
+    this.rng.state=state.rngState ?? this.rng.state;
+    this._applyFlags();
+  }
   get active() { return this.phase === 'active'; }
   /** 渲染淡出系数：active 1 → fading 线性 →0（cooldown/idle 0） */
   get visualAlpha() {
@@ -307,7 +325,7 @@ export class WeatherSystem {
     if (d.id === 'riverFog') this._tickFogClouds(dt, world, player);
 
     // 流星余烬烧灼（流星雨专属持续掉血）
-    if (d.id === 'meteor') this._tickBurns(dt);
+    if (d.id === 'meteor') this._tickBurns(dt, world);
   }
 
   _tickGlobalHp(world, player, d) {
@@ -398,13 +416,12 @@ export class WeatherSystem {
       const dmg = unit.maxHp * 0.2;
       let dealt = 0;
       if (unit === player) {
-        dealt = player.takeDamage(dmg, m.x, m.y, { pierceArmor: true, noMiss: true });
+        dealt = player.takeDamage(dmg, m.x, m.y, { source:'流星', pierceArmor: true, noMiss: true });
       } else {
-        const res = unit.takeDamage(dmg, { pierceArmor: true });
-        dealt = res?.dealt ?? 0;
+        dealt = environmentHit(world, unit, dmg);
       }
       // 无敌帧/miss 吃掉的砸击不上余烬
-      if (dealt > 0) this.burns.push({ e: unit, t: 3, acc: 0, isPlayer: unit === player });
+      if (dealt > 0 && !unit.dead) this.burns.push({ e: unit, t: 3, acc: 0, isPlayer: unit === player });
     };
     // 网格查询（世界空间格，判定半径 = 流星半径）
     const R = m.r;
@@ -418,7 +435,7 @@ export class WeatherSystem {
     if (pdx * pdx + pdy * pdy <= R * R) hit(player);
   }
 
-  _tickBurns(dt) {
+  _tickBurns(dt, world) {
     // 每秒 2% 最大生命，持续 3 秒（走 takeDamage，能打死，但吃不到护甲）
     for (let i = this.burns.length - 1; i >= 0; i--) {
       const b = this.burns[i];
@@ -428,8 +445,8 @@ export class WeatherSystem {
       while (b.acc >= 1) {
         b.acc -= 1;
         const dmg = b.e.maxHp * 0.02;
-        if (b.isPlayer) b.e.takeDamage(dmg, b.e.x, b.e.y, { pierceArmor: true, noMiss: true });
-        else b.e.takeDamage(dmg, { pierceArmor: true });
+        if (b.isPlayer) b.e.takeDamage(dmg, b.e.x, b.e.y, { source:'流星余烬', pierceArmor: true, noMiss: true });
+        else environmentHit(world, b.e, dmg);
       }
       if (b.t <= 0) this.burns.splice(i, 1);
     }

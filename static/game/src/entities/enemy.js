@@ -23,7 +23,7 @@ import { audio } from '../systems/audio.js';
 // 第一百三十一轮：Boss 过载减伤（0.5s 掉血 ≥10% maxHp → 一层 50% 乘算减伤）
 import { OverloadGuard } from '../systems/overload.js';
 // 第二百零一轮：火焰/冰冻状态（点燃传染、减速、冻结、冻伤）
-import { tickStatus, statusSpeedMul } from '../systems/status.js';
+import { tickStatus, statusSpeedMul, environmentHit } from '../systems/status.js';
 
 /**
  * 第九十二轮：标准 Boss 弹幕的七彩结晶环配色（与芙兰符卡的 RAINBOW 同组）。
@@ -689,7 +689,7 @@ export class Enemy extends Entity {
           }
         }
         // 第一百三十二轮：接触伤害附加波次真伤（6 波起，无视护甲直扣 HP）
-        player.takeDamage(dmg, this.x, this.y, { trueBonus: this.trueBonusFor(world) });
+        player.takeDamage(dmg, this.x, this.y, { source: this.def.name, trueBonus: this.trueBonusFor(world) });
         // 撞击后自己也退一点（台风天全场免击退，这一下也免）
         if (!(wxW?.noKnockback)) this.applyKnockback(player.x, player.y, 40);
       }
@@ -702,7 +702,7 @@ export class Enemy extends Entity {
       this._chaosHitCd = Math.max(0, (this._chaosHitCd ?? 0) - dt);
       const rrFoe = this.radius + aimFoe.radius;
       if (this._chaosHitCd <= 0 && aimDist < rrFoe) {
-        aimFoe.takeDamage(this.damage, {});
+        environmentHit(world, aimFoe, this.damage, false);
         this._chaosHitCd = 0.5;
         world?.fx?.nova?.(aimFoe.x, aimFoe.y, 14, '#ffb0a0');
       }
@@ -1260,6 +1260,7 @@ export class Enemy extends Entity {
 
   /** 进入蓄力状态（charger 和 Boss 第二阶段之后的冲锋都用它） */
   _beginCharge(nx, ny, windup) {
+    this._cueDuration = windup;
     this.state = 'windup';
     this.stateTimer = windup;
     this.chargeDirX = nx;
@@ -1493,7 +1494,7 @@ export class Enemy extends Entity {
     const d = dist(this.x, this.y, player.x, player.y);
     if (d < radius + player.radius) {
       // 第一百三十二轮：自爆同样附加波次真伤（接触类伤害）
-      player.takeDamage(dmg, this.x, this.y, { trueBonus: this.trueBonusFor(world) });
+      player.takeDamage(dmg, this.x, this.y, { source: this.def.name, trueBonus: this.trueBonusFor(world) });
     }
     world.fx.explosion(this.x, this.y, radius, this.color);
     world.camera.shake(6, 0.2);

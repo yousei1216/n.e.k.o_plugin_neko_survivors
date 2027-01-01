@@ -23,7 +23,8 @@ import { angleTo, clamp, dist, TAU } from '../core/math.js';
 import { effectiveLuck } from '../core/stats.js';
 import { expandTerrain, blockedAt, resolveTerrain, findFreeSpot } from '../data/terrain.js';
 import { expandHazards, hazardAt, HAZARD_KINDS, iceBlobRadius } from '../data/hazards.js';
-import { applyWeaponStatus, applySlow, applyFrostbite, applyIgnite, applyChill } from './status.js';
+import { applyWeaponStatus, applySlow, applyFrostbite, applyIgnite, applyChill, environmentHit } from './status.js';
+import { onStrike, onElementKill, strikeMultiplier } from './builds.js';
 
 export const WORLD_SIZE = 2400;
 
@@ -49,7 +50,7 @@ function getRewardItemPool() {
   return ITEMS.filter((it) => {
     // 第八十五轮：芙兰专属（莱万汀）不进宝箱/宝箱怪奖励池 ——
     // 用户："应该只有打败芙兰才能获得。"
-    if (it.flandreOnly) return false;
+    if (it.flandreOnly || it.optIn) return false;
     // 第一百三十四轮：Boss 专属掉落红品（小鱼干等 8 件）同理排除 ——
     // 唯一入口是第 10/20 波 Boss 击杀掉落。
     if (it.bossDropOnly) return false;
@@ -170,19 +171,24 @@ export class World {
 
     // 多玩家帮助函数：返回当前活跃的玩家数组（P1 永远在，队友按存在过滤）。
     // 主干（仇恨/弹幕/拾取/结算）一律遍历这个数组，不写死单数。
-    this.partners = () => [this.player2, this.player3, this.player4].filter(Boolean);
+    // 只在队员更换时重建；倒地状态仍在每次查询中读取。
+    let p1, p2, p3, p4, roster, mates;
     this.players = () => {
-      const ps = [this.player];
-      for (const p of this.partners()) ps.push(p);
-      return ps;
+      if (!roster || p1!==this.player || p2!==this.player2 || p3!==this.player3 || p4!==this.player4) {
+        p1=this.player; p2=this.player2; p3=this.player3; p4=this.player4;
+        mates = [p2,p3,p4].filter(Boolean);
+        roster = [p1,...mates];
+      }
+      return roster;
     };
+    this.partners = () => { this.players(); return mates; };
     // 仇恨目标选择器（DeepSeek 建议的抽象）：谁离得近打谁。
     // 倒地（downed）和已死的玩家不可被选为目标；全都不可选时回落 P1。
     this.nearestPlayerTo = (x, y) => {
       let best = null, bestD = Infinity;
       for (const p of this.players()) {
         if (!p || p.dead || p.downed) continue;
-        const d = Math.hypot(p.x - x, p.y - y);
+        const d = (p.x - x)**2 + (p.y - y)**2;
         if (d < bestD) { bestD = d; best = p; }
       }
       return best ?? this.player;
@@ -201,7 +207,7 @@ export class World {
     //  是否会在成长后达到一击秒杀当前的玩家，如果是就不加强。我们不能
     //  因为玩家秒怪就让怪的攻击无脑成长到玩家满血也一击死。那样子买
     //  +攻击-血量的道具等于单纯给自己加难度了。"
-    // 不进 UI、不进存档（新一局重新适应，读档回 1 重适应几波即可）。
+    // 同一局的调节倍率随波首和商店存档恢复。
     this.diffHp = 1;           // 敌人血量成长乘数
     this.diffDmg = 1;          // 敌人攻击成长乘数（受"一击线"门约束）
     this._killAges = [];       // 本波每个被击杀敌人的存活时长（秒）
@@ -269,6 +275,8 @@ export class World {
     scaling.damage *= this.diffDmg;
     // 本波击杀统计重置（动态难度检测数据）
     this._killAges.length = 0;
+    this._midAges=[];
+    this._midPeak=0;
     this._waveT = 0;
     this._maxContactDmg = 0;
     this.waveScaling = scaling;
@@ -316,7 +324,7 @@ export class World {
     this.mimicsSpawned = 0;
     this.mimicTimer = 3 + this.rng.next() * 5;
     this.mimicInterval = this.mimicsTotal > 0 ? this.waveDuration / this.mimicsTotal : Infinity;
-    this.pendingItemRewards = [];
+    // 跨波保留，超出上限由 Game._beginWave 统一处理。
     this.treasureKills = 0;
     this.chestsOpened = 0;
 
@@ -527,7 +535,8 @@ export class World {
     // 第十六轮：走 stats.luckEff（含角色幸运倍率），理由见 spawnTreasureMimic。
     const luckBonus = Math.min(1, Math.max(0, (player?.stats?.luckEff ?? 0) / 220));
     // 动态 import 会打乱打包/启动顺序，这里直接用顶部已导入的道具表
-    const pool = this._itemPool ?? (this._itemPool = getRewardItemPool());
+    const all = this._itemPool ??= getRewardItemPool();
+    const pool = player?.duoMode ? all : (this._soloItemPool ??= all.filter(it=>it.id!=='rescue_ribbon'));
     if (!pool || pool.length === 0) return null;
 
     // 按价格分层加权：幸运越高越容易出贵的
@@ -698,7 +707,7 @@ export class World {
         if (p._hzTick >= hk.pTick) {
           p._hzTick -= hk.pTick;
           // 百分比最大生命 + 保底：开局只有 ~12 血时 3.5% 才 0.4 点，不设保底熔岩和毒池就没区别了
-          p.takeDamage(0, p.x, p.y, { fixedDamage: Math.max(hk.pMin, p.maxHp * hk.pPct), ignoreIFrames: true, noMiss: true });
+          p.takeDamage(0, p.x, p.y, { source:lava?'熔岩':'毒雾', fixedDamage: Math.max(hk.pMin, p.maxHp * hk.pPct), ignoreIFrames: true, noMiss: true });
           this.fx.hit?.(p.x, p.y, lava ? '#ff8a3a' : p._poisonDeep ? '#b060e8' : '#7fae4a', {});
         }
       } else {
@@ -1242,10 +1251,12 @@ export class World {
     // 超过 100% 的部分不再浪费：每 1% 溢出折算 +2% 暴击伤害；
     // 判定概率封顶 100%（必爆）。
     const critOverflow = Math.max(0, critChance - 100);
-    const isCrit = this.rng.next() * 100 < Math.min(100, critChance);
-    let dmg = baseDamage;
+    const guaranteed = weapon && player.effects?.nextCrit;
+    const isCrit = guaranteed || this.rng.next() * 100 < Math.min(100, critChance);
+    let dmg = baseDamage * strikeMultiplier(player, weapon, target);
     if (isCrit) {
-      dmg *= 1 + (stats.critDamage + critOverflow * 2
+      const iceCrit = player.pairs?.has('ice:precision') && target.st?.frozenT > 0 ? 100 : 0;
+      dmg *= 1 + (stats.critDamage + critOverflow * 2 + iceCrit
         + (weapon?.def?.critDamageBonus ?? 0)) / 100;
     }
 
@@ -1300,6 +1311,7 @@ export class World {
       }
       if (wx.playerOut !== 1) dmg *= wx.playerOut;
     }
+    const beforeHp = target.hp;
     const res = target.takeDamage(dmg, { pierceArmor: opts.pierceArmor });
     // 第一百四十六轮：近战计量 —— 累计近战伤害达玩家 maxHp 10% 触发幻影剑
     //（dealDamage 顶部已处理格挡分支，能走到这里的都是真伤害）
@@ -1320,6 +1332,8 @@ export class World {
     }
 
     const dealt = res.dealt;
+    if (guaranteed) player.effects.nextCrit = false;
+    this._weaponStats(weapon, target, beforeHp, dealt);
     player.damageDealt += dealt;
     if (weapon) weapon.damageDealt += dealt;
 
@@ -1341,10 +1355,10 @@ export class World {
         && this.rng.next() < 0.2) {
       const kind = (this.rng.next() * 4) | 0;
       if (kind === 0) {
-        applyFrostbite(target, Math.max(2, dealt * 0.3), 4, weapon);
+        applyFrostbite(target, Math.max(2, dealt * 0.3), 4, {player,weapon});
         this.fx?.damageText?.(target.x, target.y - target.radius - 8, '中毒', false, '#8ce77a');
       } else if (kind === 1) {
-        applyIgnite(target, Math.max(2, dealt * 0.3), 4, weapon);
+        applyIgnite(target, Math.max(2, dealt * 0.3), 4, {player,weapon});
         this.fx?.damageText?.(target.x, target.y - target.radius - 8, '燃烧', false, '#ff9a4a');
       } else if (kind === 2) {
         applyChill(target, 100, player, this);
@@ -1400,7 +1414,7 @@ export class World {
 
     // 吸血
     const ls = stats.lifesteal + (weapon?.def?.lifesteal ?? 0);
-    if (ls > 0) player.applyLifesteal(ls);
+    if (ls > 0 && !player.isPhantom) player.applyLifesteal(ls);
 
     // ---- 第一百三十四轮：超载芯片 —— 命中让敌人"受到的伤害 +1%"----
     // 最多 30%。挂在目标身上（enemy.debuffTakenPct），永久叠（用户没给
@@ -1456,7 +1470,24 @@ export class World {
     if (res.killed) {
       this._onKill(player, target, weapon);
     }
+    if (!opts.shard && !opts.noBoon && !opts.noCritAgain && !opts.noLobster) {
+      onStrike(this,player,weapon,target,dealt,isCrit,res.killed);
+    }
     return dealt;
+  }
+
+  _weaponStats(weapon, target, beforeHp, dealt) {
+    if (!weapon?.waveStats || target.isChest) return;
+    const n = Math.min(beforeHp ?? dealt, dealt);
+    weapon.waveStats.damage += n;
+    if (target.boss || target.midboss) weapon.waveStats.boss += n;
+  }
+
+  ultimateStrike(player, target) {
+    if (target.dead || !player) return;
+    const res = target.takeDamage(500, {pierceArmor:true});
+    player.damageDealt += res.dealt || 0;
+    if (res.killed) this._onKill(player,target,null);
   }
 
   /**
@@ -1465,17 +1496,24 @@ export class World {
    * 但能击杀（掉落照常）并计入玩家 / 武器的伤害统计。
    * 伤害数字小号彩色，普通怪只抽样显示避免刷屏。
    */
-  dealDotDamage(player, weapon, target, dmg, color = '#ff9a3d') {
+  dealDotDamage(player, weapon, target, dmg, color = '#ff9a3d', secondary = false) {
     if (!target || target.dead || !(dmg > 0)) return 0;
+    player ??= this.player;
+    if (!player) return 0;
+    const beforeHp = target.hp;
     const res = target.takeDamage(dmg, { dot: true });
     if (res.dodged || res.blocked) return 0;
     const dealt = res.dealt ?? 0;
+    this._weaponStats(weapon, target, beforeHp, dealt);
     if (player) player.damageDealt += dealt;
     if (weapon) weapon.damageDealt += dealt;
     if (dealt >= 1 && (target.boss || target.elite || Math.random() < 0.45)) {
       this.fx.damageText(target.x + (Math.random() - 0.5) * 10, target.y - target.radius * 0.6, dealt, false, color);
     }
-    if (res.killed) this._onKill(player, target, weapon);
+    if (res.killed) {
+      this._onKill(player, target, weapon);
+      if (!secondary) onElementKill(this,player,weapon,target,dealt);
+    }
     return dealt;
   }
 
@@ -1513,7 +1551,12 @@ export class World {
   }
 
   _onKill(player, enemy, weapon) {
+    if (enemy.killSettled) return;
+    // 分身保留自己的战斗属性，掉落、开箱和击杀归本体。
+    if (player.isPhantom) player = player.ownerPlayer;
+    enemy.killSettled=true;
     enemy.dead = true;
+    if (enemy.errandTarget) enemy.errandKilled = true;
     // ---- 宝箱：不走普通击杀流程 ----
     // 宝箱不是"敌人"，不计入击杀数、不掉经验/材料，
     // 只结算它自己预先掷好的奖励（道具或医疗包）。
@@ -1529,8 +1572,12 @@ export class World {
     this.totalKills++;
     player.kills++;
     if (weapon) weapon.kills++;
+    if (weapon?.waveStats) weapon.waveStats.kills++;
     // 动态难度统计：这个敌人活了多久（秒杀检测用）
     if (enemy._bornWaveT != null) this._killAges.push(this._waveT - enemy._bornWaveT);
+    if (this._midWave && enemy._bornWaveT!=null && !enemy.elite && !enemy.boss) {
+      this._midAges.push(this._waveT-enemy._bornWaveT);
+    }
 
     // 掉落
     this._dropLoot(player, enemy);
@@ -1712,6 +1759,9 @@ export class World {
     // 生成路径）；已是 homing 的保持原样。近战 sweep/thrust 不发弹，
     // 天然不受影响。追踪强度 3 = 与星杖系追踪武器一致。
     const p = cfg.ownerPlayer ?? this.player;
+    const bonus = (p?.routes?.ranged >= 6 ? 2 : 0)
+      + (p?.pairs?.has('turret:ranged') && ['turret','ranged'].includes(cfg.kind) ? 1 : 0);
+    if (bonus) cfg = {...cfg, pierce:(cfg.pierce ?? 0) + bonus};
     if (p?.hasItem?.('smart_wand') && !cfg.fromPet
         && cfg.behavior && cfg.behavior !== 'homing'
         && cfg.behavior !== 'orbit' && cfg.behavior !== 'spin') {
@@ -1776,6 +1826,17 @@ export class World {
   // =========================================================
   // 每帧更新
   // =========================================================
+  // 普通波中段采样，仅用于平衡分析，不改变刷怪和难度。
+  recordPace() {
+    if (this.waveConfig?.isBoss || this.specialWave) return;
+    const ages=this._midAges || [];
+    this.pace ??= [];
+    this.pace.push({wave:this.currentWave+1, peak:this._midPeak, kills:ages.length,
+      mean:ages.length ? ages.reduce((sum,a)=>sum+a,0)/ages.length : null,
+      fast:ages.filter(a=>a<1.5).length});
+    if (this.pace.length>30) this.pace.shift();
+  }
+
   update(dt, player, waveElapsed) {
     this.player = player;
     // 动态难度：本波计时（击杀存活时长/超时判定的基准）
@@ -1784,6 +1845,8 @@ export class World {
     // Boss 阶段需要知道"剩余时间比例"。main.js 负责计时，
     // 这里把 waveElapsed 换算成比例注入，Boss 就能同时用血量/时间双触发。
     const dur = this.waveDuration || 1;
+    this._midWave = waveElapsed>=dur*0.25 && waveElapsed<=dur*0.75 && !this.specialWave && !this.waveConfig?.isBoss;
+    if (this._midWave) this._midPeak=Math.max(this._midPeak,this.enemies.items.length);
     this.bossTimeRatio = clamp(1 - (waveElapsed || 0) / dur, 0, 1);
 
     // ---- 重建空间网格 ----
@@ -1847,7 +1910,7 @@ export class World {
           const dx = e.x - b.x; const dy = e.y - b.y;
           const rr = e.radius + (b.radius ?? 6);
           if (dx * dx + dy * dy <= rr * rr) {
-            e.takeDamage(b.damage ?? 4, { pierceArmor: true });
+            environmentHit(this, e, b.damage ?? 4);
             b.dead = true;
             this.fx?.nova?.(b.x, b.y, 12, '#a8b6ff');
             break;
@@ -1914,7 +1977,7 @@ export class World {
       arr.splice(i, 1);
       for (const p of this.players()) {
         if (dist(p.x, p.y, s.x, s.y) < s.r + p.radius) {
-          p.takeDamage(s.dmg, s.x, s.y, { trueBonus: s.trueBonus });
+          p.takeDamage(s.dmg, s.x, s.y, { source:'迫击炮', trueBonus: s.trueBonus });
         }
       }
       this.fx?.explosion?.(s.x, s.y, s.r, s.color ?? '#ffb03a');
@@ -1984,7 +2047,6 @@ export class World {
       e.dead = true;
       cleaned++;
       const v = Math.max(1, Math.round(e.materialValue * ratio * damp));
-      this.pickups.add(new Pickup(PICKUP_TYPE.MATERIAL, e.x, e.y, v));
       bonus += v;
     }
     this.enemies.sweep();
@@ -1995,6 +2057,7 @@ export class World {
     this.iceZones.length = 0;
     this.mortarShells.length = 0;
     this.lastCleanupBonus = bonus;
+    if (bonus > 0) player.gainMaterials?.(bonus);
     return cleaned;
   }
 

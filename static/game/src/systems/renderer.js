@@ -11,8 +11,10 @@ import { TAU, clamp } from '../core/math.js';
 import { MOBILE, MOBILE_TUNE } from '../core/mobile.js';
 import { PICKUP_TYPE } from '../entities/pickup.js';
 import { FX_TYPE, fxSettings } from '../systems/fx.js';
+import { drawErrand } from './errands.js';
 // 敌人贴图（第七轮）。没加载到贴图时**照旧走几何形状**，所以贴图始终是可选增强。
 import { sprites } from '../core/assets.js';
+import { drawAttackCue, drawIncoming, stamp } from './attack-art.js';
 // 吸取半径要从宠物那边取，避免渲染器和逻辑各写一个数字导致环和实际范围对不上
 import { PET_VACUUM_RADIUS } from '../entities/pet.js';
 // 第五十四轮：芙兰战空气墙可视化的竞技场矩形（和逻辑层同一个数值来源）
@@ -359,7 +361,9 @@ export class Renderer {
 
     // ---- 敌人 ----
     for (const e of world.enemies.items) {
-      if (!camera.isVisible(e.x, e.y, 60)) continue;
+      const margin = e.state === 'aim' ? 1010 : e.jetPhase ? 950 :
+        e.state === 'windup' ? 600 : (e.boss || e.midboss) ? 150 : 60;
+      if (!camera.isVisible(e.x, e.y, margin)) continue;
       this._drawEnemy(ctx, e);
     }
     // ---- 第一百五十三轮：变异体黑红飘散粒子（敌人之上、子弹之下）----
@@ -380,6 +384,7 @@ export class Renderer {
     let special = null;
     for (const b of world.enemyBullets.items) {
       if (b.halloween) continue;   // 万圣节弹走自己的发光批处理（下面 HR.drawWorldFx）
+      if (b.laneLead && b.traveled < 390 && camera.isVisible(b.x, b.y, 190)) drawIncoming(ctx, b);
       if (!camera.isVisible(b.x, b.y, 40)) continue;
       if (b.laser || b.shape === 'jade') (special ??= []).push(b);
       else batch.push(b);
@@ -444,6 +449,7 @@ export class Renderer {
     // ---- 第二百轮 C：判定点（东方式）----
     // 立绘放大后，玩家看不出"到底哪里会被打中"。弹幕靠近时在角色中心浮出
     // 判定圈（真实弹幕判定半径 hitR）+ 白色核心点，离得越近越清晰。
+    drawErrand(ctx, world, camera);
     this._drawHitDot(ctx, player, world);
     for (const mate of (world.partners?.() ?? [])) this._drawHitDot(ctx, mate, world);
 
@@ -1561,6 +1567,9 @@ export class Renderer {
 
     ctx.save();
     ctx.translate(e.x, e.y);
+    if (e.boss || e.midboss || e.behavior === 'charger') {
+      drawAttackCue(ctx, e, !this._fxSaturated());
+    }
 
     // 第十五轮 ④：`facePlayer` —— 让 Boss 的"头"始终朝着玩家。
     //
@@ -1630,6 +1639,17 @@ export class Renderer {
       ctx.moveTo(0, 0);
       ctx.lineTo(Math.cos(e.aimAngle) * 1000, Math.sin(e.aimAngle) * 1000);
       ctx.stroke();
+      if (locked) {
+        ctx.strokeStyle = '#fff1be';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.rotate(e.aimAngle);
+        ctx.beginPath();
+        for (let x = 45; x < 1000; x += 90) {
+          ctx.moveTo(x - 7, -6); ctx.lineTo(x, 0); ctx.lineTo(x - 7, 6);
+        }
+        ctx.stroke();
+      }
       ctx.restore();
     }
     if (e.behavior === 'blink' && e.state === 'blinkOut') {
@@ -2968,6 +2988,7 @@ export class Renderer {
         // 199 轮：出剑预警 —— 细亮线（指示起手方向）+ 淡淡的扫程扇面（指示这把剑将要扫过哪里）。
         // 越接近出剑越亮、扇面越实；纯画面，不参与判定。
         const t = fight.t ?? 0, near = 1 - Math.min(1, L.warn / 0.85);
+        if (!this._fxSaturated()) stamp(ctx, 'cast_sun', L.x, L.y, 85 - near * 32, t * 2, 0.85);
         ctx.save();
         ctx.translate(L.x, L.y);
         if (L.sweep) {
@@ -2980,6 +3001,14 @@ export class Renderer {
           ctx.fill();
         }
         ctx.rotate(L.angle);
+        ctx.globalAlpha = 0.12 + near * 0.18;
+        ctx.fillStyle = '#ff4532';
+        ctx.fillRect(0, -L.width / 2, L.len, L.width);
+        ctx.globalAlpha = 0.6 + near * 0.4;
+        ctx.strokeStyle = '#ffbc72';
+        ctx.setLineDash([12, 8]);
+        ctx.lineDashOffset = -t * 60;
+        ctx.strokeRect(0, -L.width / 2, L.len, L.width);
         ctx.globalAlpha = (0.35 + 0.5 * near) * (0.75 + 0.25 * Math.sin(t * 28));
         ctx.fillStyle = '#ffd9b0';
         ctx.fillRect(0, -1.5, L.len, 3);
@@ -3134,6 +3163,7 @@ export class Renderer {
     for (const s of shells) {
       if (!camera.isVisible(s.x, s.y, s.r + 40)) continue;
       const p = 1 - Math.max(0, s.t) / s.max;
+      if (!this._fxSaturated()) stamp(ctx, 'cast_sun', s.x, s.y, s.r * (1.45 - 0.4 * p), now, 0.25 + p * 0.45);
       ctx.fillStyle = 'rgba(255,110,50,' + (0.08 + 0.2 * p) + ')';
       ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, TAU); ctx.fill();
       ctx.strokeStyle = 'rgba(255,150,60,0.9)';
@@ -4018,6 +4048,8 @@ export class Renderer {
       }
 
       case FX_TYPE.IMPACT: {
+        if (fx.power >= 0.75 && !this._fxSaturated())
+          stamp(ctx, 'burst_star', fx.x, fx.y, 24 + 32 * k, fx.angle, fade * 0.7);
         // 近战命中的核心表现：放射星芒 + 白核 + 加色发光
         ctx.save();
         ctx.translate(fx.x, fx.y);
@@ -4283,6 +4315,7 @@ export class Renderer {
       }
 
       case FX_TYPE.BEAM: {
+        if (!this._fxSaturated()) stamp(ctx, 'cast_ice', fx.x, fx.y, 22 + 12 * k, k, fade * 0.7);
         ctx.save();
         ctx.globalAlpha = fade;
         ctx.strokeStyle = fx.color;
@@ -4379,6 +4412,8 @@ export class Renderer {
       }
 
       case FX_TYPE.EXPLOSION: {
+        if (fx.radius >= 45 && !this._fxSaturated())
+          stamp(ctx, 'burst_star', fx.x, fx.y, Math.min(fx.radius, 145) * (0.65 + k), 0, fade * 0.85);
         // 第九轮升级：原来只有一层径向渐变，视觉上"糊成一团橙色"。
         // 现在分三层：白热核心 → 主火球 → 外圈冲击环，
         // 并且用加色混合，让它在弹幕堆里也能"亮"出来。
@@ -5345,7 +5380,8 @@ export class Renderer {
             shell.textX = lx(g.left);
             shell.textY = ly(g.top + g.height / 2);
           }
-          this._hudShell = shell;
+          // 继续商店存档时 HUD 可能尚未显示。不要缓存隐藏元素的零尺寸。
+          this._hudShell = shell.w > 4 && shell.h > 4 ? shell : null;
           this._hudShellW = W;
           this._hudShellH = H;
         }
@@ -5366,7 +5402,7 @@ export class Renderer {
       const dispRatio = S.hpDisp;
 
       // ---- 护盾平滑 ----
-      const shieldRatio = Math.max(0, Math.min(1, player.shield / player.maxHp));
+      const shieldRatio = Math.max(0, Math.min(1, (player.shield + (player.boxShield || 0)) / player.maxHp));
       if (S.shieldDisp == null) S.shieldDisp = shieldRatio;
       else {
         const k = 1 - Math.exp(-dt * 10);       // 双向平滑（扣除/回复都动画）
@@ -5763,6 +5799,12 @@ export class Renderer {
     }
 
     // 玩家
+    if (world.errand) {
+      const q=world.errand, point=q.target ?? q.points[q.stage];
+      const m=toMap(point.x,point.y);
+      ctx.fillStyle='#ffdd44';
+      ctx.fillRect(m.x-4,m.y-4,8,8);
+    }
     const pp = toMap(player.x, player.y);
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();

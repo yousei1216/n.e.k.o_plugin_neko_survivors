@@ -87,6 +87,9 @@ export const WEAPON_ARCH = {
  * 一件道具只归一个流派（决定它受哪个角色的加权）。
  */
 export const ITEM_ARCH = {
+  spare_box:'tank', sister_yarn:'speed', fish_credit:'luck', steam_tongue:'fire',
+  paw_spring:'speed', sour_milk:'damage', piggy_bank:'luck', cat_territory:'ranged',
+  rescue_ribbon:'tank', defiant_cat:'crit', overheat:'turret', last_lamp:'damage',
   // 生存
   warm_milk: 'tank',
   cat_armor: 'tank',

@@ -1,0 +1,43 @@
+.touch-ui #game, #touch-controls button { touch-action:none; }
+.touch-ui #app { overflow:hidden; }
+.touch-ui #overlay { padding:10px; overscroll-behavior:contain; scrollbar-gutter:auto; }
+.touch-ui #overlay button { min-height:42px; touch-action:manipulation; }
+.touch-ui .title-panel .key, [data-toy] [data-act="exit"] { display:none; }
+.touch-ui .title-panel .keys::after {
+  content:"横屏左侧滑动移动，右侧按住瞄准 · 竖屏单指移动，双指瞄准";
+  display:block; text-align:center; font-size:13px; color:#744772;
+}
+.touch-ui .hud-top { padding:5px 8px; gap:4px; }
+.touch-ui .hud-bottom { padding:6px; }
+.touch-ui .hud-stats { display:none; }
+#touch-controls { position:fixed; inset:0; z-index:16; pointer-events:none; }
+#touch-controls button {
+  min-width:44px; height:44px; background:#291842ad; border:1px solid #ffccea;
+  color:white; border-radius:24px; font:bold 14px sans-serif; padding:0 12px;
+  pointer-events:auto; user-select:none; -webkit-user-select:none;
+}
+#touch-controls button:active { background:#be4d93; }
+.touch-pause { position:absolute; top:68px; right:max(12px,env(safe-area-inset-right)); }
+.touch-actions { position:absolute; bottom:114px; right:max(12px,env(safe-area-inset-right)); display:flex; gap:10px; }
+.move-pad { position:absolute; transform:translate(-50%,-50%); width:104px; height:104px;
+  border-radius:50%; border:2px solid #ffe0f9aa; background:#301a5266; }
+.move-pad i { display:block; margin:30px; width:40px; height:40px; border-radius:50%; background:#ffbadccc; }
+@media(max-width:1100px) {
+  .touch-ui #overlay .title-scene { flex-direction:column; justify-content:flex-start; gap:14px; padding:25px 0; width:100%; min-width:0; }
+  .touch-ui .title-scene > :is(.title-gacha,.title-minigame,.life-hub-btn,.title-farm,.title-fishing,.title-figures) {
+    position:relative; inset:auto; transform:none; width:min(360px,100%); max-height:none;
+  }
+  .touch-ui .title-panel { width:min(580px,100%); padding:20px 12px; }
+  .touch-ui .shop-body { grid-template-columns:minmax(0,1fr); }
+  .touch-ui .stat-panel { position:static; max-height:none; }
+}
+@media(max-width:600px) {
+  .touch-ui #overlay .screen { padding:14px 10px; min-width:0; }
+  .touch-ui .shop-screen .char-grid { grid-template-columns:minmax(0,1fr); }
+  .touch-ui .shop-screen > .shop-foot { position:sticky; bottom:0; z-index:3; background:#fffafd; padding:6px; border-radius:12px; }
+  .touch-ui #char-grid + .btn-row { position:sticky; bottom:0; z-index:3; background:#fffafd; padding:6px; border-radius:12px; }
+  .touch-ui .hud-top { width:145%; transform:scale(.69); transform-origin:top left; }
+  .touch-ui .hud-bottom { transform:scale(.72); transform-origin:bottom left; }
+  .touch-ui .diff-row, .touch-ui .btn-row { flex-wrap:wrap; }
+  .touch-ui .title-panel h1 { font-size:32px; }
+}
